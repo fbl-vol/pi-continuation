@@ -13,7 +13,7 @@ import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, 
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
 import { abandonLaunchApproval, abandonLaunchAssignment, archiveLaunchNotices, closeLaunchAssignment,
   endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, recordAssignmentOutcome, spawnPath,
-  startRetainedAssignment } from './delegation.mjs';
+  startRetainedAssignment, supervisorPendingPath, supervisorStartPath, withSupervisorStartupFence } from './delegation.mjs';
 import { attentionContent } from './attention.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
 import { createAnnotations } from './annotations.mjs';
@@ -1235,27 +1235,29 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   pi.on('session_start', async (event, ctx) => {
     if (active()) { void reconcile(ctx); return; }
     if (!bootstrapId || event.reason !== 'startup') return;
-    const path = join(root, `supervisor-start-${bootstrapId}.json`);
+    if (!uuid(bootstrapId)) throw new Error('Invalid supervisor bootstrap ID');
+    const path = supervisorStartPath(root, bootstrapId);
     let intent;
     try {
-      intent = await readJson(path);
-      const pending = await readJson(join(root, 'supervisor-start-pending.json'));
-      if (!uuid(bootstrapId) || pending.token !== bootstrapId || intent.id !== bootstrapId ||
-          intent.status !== 'start-requested' || intent.pane?.pane_id !== paneId ||
-          intent.cwd !== ctx.cwd || !ctx.sessionManager.getSessionFile())
-        throw new Error('Supervisor bootstrap identity or intent changed');
-      const activating = { ...intent, status: 'activating',
-        sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() };
-      await atomicJson(path, activating);
-      intent = activating;
+      intent = await withSupervisorStartupFence(root, bootstrapId, async () => {
+        const starting = await readJson(path);
+        const pending = await readJson(supervisorPendingPath(root));
+        if (pending.token !== bootstrapId || starting.id !== bootstrapId ||
+            starting.status !== 'start-requested' || starting.pane?.pane_id !== paneId ||
+            starting.cwd !== ctx.cwd || !ctx.sessionManager.getSessionFile())
+          throw new Error('Supervisor bootstrap identity or intent changed');
+        const activating = { ...starting, status: 'activating',
+          sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() };
+        await atomicJson(path, activating);
+        return activating;
+      });
       await command('start', ctx, { bootstrap: true });
       if (!active() || state.supervisorSession !== ctx.sessionManager.getSessionId() ||
           state.paused || !state.acceptStarts)
         throw new Error('Supervisor bootstrap was not established');
       await atomicJson(path, { ...intent, status: 'ready', sessionId: state.supervisorSession });
     } catch (error) {
-      if (['start-requested', 'activating'].includes(intent?.status))
-        await atomicJson(path, { ...intent, status: 'held', failure: error.message });
+      if (intent?.status === 'activating') await atomicJson(path, { ...intent, status: 'held', failure: error.message });
       throw error;
     }
   });

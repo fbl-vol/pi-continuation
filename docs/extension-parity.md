@@ -145,11 +145,11 @@ before creating an owner. A gracefully stopped supervisor can be replaced while
 retaining worker, route, notice and pause state; an unresolved lock or ambiguous
 native space/start effect remains held, never retried as another supervisor.
 A definite Herdr busy refusal before input submission is recorded without leaving
-an unresolved startup fence if the readiness window expires. For an older
-`start-requested` record with no activation and an absent exact pane and terminal,
-the native launch can ask once to retire the named attempt before continuing.
-It preserves startup history and does not replay the old attempt. Missing or
-changed evidence, an ownership lock, or a recorded activation still blocks.
+an unresolved startup fence if the readiness window expires. Definitive refusal
+and bootstrap activation are recorded under the same per-attempt fence. A later
+explicit launch can reconcile matching durable refusal evidence without replaying
+the old attempt. Legacy `start-requested` records without that proof still block,
+even when the pane is absent.
 This is not automatic enrollment on package installation and does not waive
 user decisions, independent pauses or review holds. The v0.5.0 release still
 requires a running supervisor before owner launch.

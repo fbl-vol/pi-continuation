@@ -1774,55 +1774,37 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     sessionFile: spawn.child.sessionFile, status: spawn.status };
 }
 
-const supervisorPendingPath = root => join(root, 'supervisor-start-pending.json');
-const supervisorStartPath = (root, id) => join(root, `supervisor-start-${id}.json`);
+export const supervisorPendingPath = root => join(root, 'supervisor-start-pending.json');
+export const supervisorStartPath = (root, id) => join(root, `supervisor-start-${id}.json`);
 
-async function finishUnstartedSupervisor(root, id, evidence, verify) {
-  const fence = join(root, `supervisor-retirement-${id}.lock`);
+// Bootstrap must publish its activation intent under the same fence that
+// commits no-submit proof. An older bootstrap never used this fence, so an
+// older start-requested record cannot be retired based on pane absence.
+export async function withSupervisorStartupFence(root, id, operation) {
+  const path = join(root, `supervisor-start-${id}.lock`);
   const token = randomUUID();
-  await claim(fence, { token });
-  try {
-    if (!await verify()) refuse('Supervisor startup evidence changed; nothing retired');
-    await atomicJson(supervisorStartPath(root, id), evidence);
-    await release(supervisorPendingPath(root), id);
-  } finally { await release(fence, token); }
+  await claim(path, { token });
+  try { return await operation(); }
+  finally { await release(path, token); }
 }
 
-async function recoverUnstartedSupervisor(root, socketPath, ctx, worker, cwd, allowed, parallelChat) {
+async function recoverRefusedSupervisor(root, cwd, allowed, parallelChat) {
   const pendingPath = supervisorPendingPath(root);
   const pending = await optionalRecord(pendingPath);
-  if (pending === undefined) return true;
+  if (pending === undefined) return;
   const id = pending?.token;
   const blocked = () => refuse(`Supervisor startup ${id ?? 'unknown'} is unresolved; inspect before launching an owner`);
-  if (!isId(id) || parallelChat) blocked();
+  if (!isId(id) || !isId(pending.parent) || typeof pending.scope !== 'string' || parallelChat) blocked();
   const path = supervisorStartPath(root, id);
   const attempt = await optionalRecord(path);
-  if (attempt?.id !== id || !isId(pending.parent) || typeof pending.scope !== 'string' ||
-      attempt.parent?.sessionId !== pending.parent || attempt.scope !== pending.scope ||
-      attempt.cwd !== cwd || attempt.sessionId !== undefined || attempt.sessionFile !== undefined) blocked();
-  const { pane } = attempt;
-  const refused = attempt.status === 'start-refused' && attempt.failure === 'agent_pane_busy';
-  const retired = attempt.status === 'retired-unstarted';
-  if ((!refused && !retired && attempt.status !== 'start-requested') ||
-      !pane?.pane_id || !pane.terminal_id || !pane.workspace_id || !pane.tab_id) blocked();
-
-  const noOwnerOrPane = async () => {
-    if (await optionalRecord(join(root, 'supervisor.lock')) !== undefined) return false;
-    if (refused) return true;
-    try { await request(socketPath, 'pane.get', { pane_id: pane.pane_id }); return false; }
-    catch (error) { if (error.code !== 'pane_not_found') throw error; }
-    const live = await snapshot(socketPath);
-    return Array.isArray(live.panes) && ![...live.panes, ...live.agents]
-      .some(row => row.pane_id === pane.pane_id || row.terminal_id === pane.terminal_id);
-  };
-  if (!allowed() || !await noOwnerOrPane()) blocked();
-  if (!refused && !retired && !await worker.confirmDelegation(ctx, `Retire supervisor startup ${id}?`,
-    'The original supervisor pane is gone and the attempt never recorded activation. Preserve its history and continue this launch?'))
-    return false;
-  await finishUnstartedSupervisor(root, id, refused || retired ? attempt : { ...attempt, status: 'retired-unstarted' },
-    async () => await noOwnerOrPane() && isDeepStrictEqual(await optionalRecord(path), attempt) &&
-      isDeepStrictEqual(await optionalRecord(pendingPath), pending) && allowed());
-  return true;
+  if (attempt?.id !== id || attempt.status !== 'start-refused' || attempt.failure !== 'agent_pane_busy' ||
+      attempt.parent?.sessionId !== pending.parent || attempt.scope !== pending.scope || attempt.cwd !== cwd ||
+      attempt.sessionId !== undefined || attempt.sessionFile !== undefined) blocked();
+  await withSupervisorStartupFence(root, id, async () => {
+    if (!isDeepStrictEqual(await optionalRecord(path), attempt) ||
+        !isDeepStrictEqual(await optionalRecord(pendingPath), pending) || !allowed()) blocked();
+    await release(pendingPath, id);
+  });
 }
 
 async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
@@ -1856,10 +1838,12 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
     let rejectedBusy = false;
     const readinessExpired = async () => {
       if (!rejectedBusy) refuse('Supervisor shell did not become ready');
-      await finishUnstartedSupervisor(root, id,
-        { ...starting, status: 'start-refused', failure: 'agent_pane_busy' },
-        async () => isDeepStrictEqual(await optionalRecord(path), starting) &&
-          (await optionalRecord(pendingPath))?.token === id);
+      await withSupervisorStartupFence(root, id, async () => {
+        if (!isDeepStrictEqual(await optionalRecord(path), starting) || (await optionalRecord(pendingPath))?.token !== id)
+          refuse('Supervisor startup evidence changed; nothing retired');
+        await atomicJson(path, { ...starting, status: 'start-refused', failure: 'agent_pane_busy' });
+        await release(pendingPath, id);
+      });
       recordedRefusal = true;
       refuse('Herdr did not start the supervisor because its shell stayed busy. No Pi input was sent; run the command again when the shell is ready.');
     };
@@ -1991,7 +1975,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
       (!worker.hold || (commandEvidence && isDeepStrictEqual(worker.launchEvidence(ctx), commandEvidence))) &&
       !worker.promptBlocked && currentSession(ctx).leaf === session.leaf;
     const cwd = await realpath(ctx.cwd);
-    if (!await recoverUnstartedSupervisor(root, socketPath, ctx, worker, cwd, allowed, parallelChat)) return;
+    await recoverRefusedSupervisor(root, cwd, allowed, parallelChat);
     let state;
     try { state = await readSupervisor(root); }
     catch (error) { if (error.code !== 'ENOENT') throw error; state = newSupervisor(); }

@@ -702,11 +702,10 @@ for (const changedPane of [false, true]) test(`P1/P4 supervisor retries only a k
   if (!changedPane) assert.deepEqual(requests[0], requests[1]);
 });
 
-for (const scenario of ['confirm', 'cancel', 'activation recorded', 'terminal moved', 'lock during confirmation', 'proven refusal'])
+for (const scenario of ['legacy absent', 'activation recorded', 'proof mismatches', 'refusal fence busy', 'proven refusal'])
   test(`P1/P4 exact held supervisor recovery: ${scenario}`, async t => {
     const pane = { pane_id: 'old:p1', terminal_id: 'old-terminal', workspace_id: 'old', tab_id: 'old:t1' };
-    const f = await fixture(t, { supervisorWorkspaceLost: true, closedPanes: [pane.pane_id],
-      historicalPanes: scenario === 'terminal moved' ? [{ ...pane, pane_id: 'other:p2' }] : [] });
+    const f = await fixture(t, { supervisorWorkspaceLost: true, closedPanes: [pane.pane_id], historicalPanes: [] });
     await f.supervisor.emit('session_shutdown');
     const id = 'b936e2c9-9e87-42de-9837-9b38f2a7dd0d';
     const scope = 'Implement W123-D04.';
@@ -715,29 +714,25 @@ for (const scenario of ['confirm', 'cancel', 'activation recorded', 'terminal mo
     const path = join(f.root, `supervisor-start-${id}.json`);
     const attempt = { id, parent: { sessionId: parent }, scope, cwd: f.root, status: 'start-requested', pane };
     if (scenario === 'activation recorded') Object.assign(attempt, { status: 'activating', sessionId: parent });
-    if (scenario === 'proven refusal') Object.assign(attempt, { status: 'start-refused', failure: 'agent_pane_busy' });
-    const pending = { token: id, parent, scope };
+    if (['proof mismatches', 'refusal fence busy', 'proven refusal'].includes(scenario))
+      Object.assign(attempt, { status: 'start-refused', failure: 'agent_pane_busy' });
+    const pending = { token: id, parent, scope: scenario === 'proof mismatches' ? 'Different scope' : scope };
     await atomicJson(path, attempt);
     await atomicJson(pendingPath, pending);
-    f.worker.confirm(async title => {
-      assert.equal(title, `Retire supervisor startup ${id}?`);
-      if (scenario === 'lock during confirmation') await atomicJson(join(f.root, 'supervisor.lock'), { token: parent });
-      return scenario !== 'cancel';
-    });
+    if (scenario === 'refusal fence busy') await writeFile(join(f.root, `supervisor-start-${id}.lock`), '{}');
+    f.worker.confirm(() => assert.fail('No confirmation can substitute for refusal proof'));
     const launch = f.worker.command('start-implementation', scope);
-    if (scenario === 'confirm' || scenario === 'proven refusal') {
+    if (scenario === 'proven refusal') {
       await assert.rejects(launch, /held for inspection .*disconnected before response/);
       assert.notEqual((await readJson(pendingPath)).token, id);
-      assert.deepEqual(await readJson(path), scenario === 'confirm' ? { ...attempt, status: 'retired-unstarted' } : attempt);
       assert.deepEqual(f.effects, ['supervisor-workspace']);
     } else {
-      if (scenario === 'cancel') await launch;
-      else await assert.rejects(launch, scenario === 'lock during confirmation' ? /evidence changed/ : /is unresolved/);
+      await assert.rejects(launch, scenario === 'refusal fence busy' ? { code: 'EEXIST' } : /is unresolved/);
       assert.deepEqual(await readJson(pendingPath), pending);
-      assert.deepEqual(await readJson(path), attempt);
       assert.deepEqual(f.effects, []);
     }
-    assert.equal(f.worker.confirmations.length, ['confirm', 'cancel', 'lock during confirmation'].includes(scenario) ? 1 : 0);
+    assert.deepEqual(await readJson(path), attempt);
+    assert.equal(f.worker.confirmations.length, 0);
   });
 
 test('P1/P4 definitive busy expiry records the rejection without leaving a pending startup', async t => {
@@ -757,6 +752,32 @@ test('P1/P4 definitive busy expiry records the rejection without leaving a pendi
   assert.equal(attempt.failure, 'agent_pane_busy');
   await assert.rejects(readJson(join(f.root, 'supervisor-start-pending.json')), { code: 'ENOENT' });
   assert.deepEqual(f.effects, ['supervisor-workspace', 'supervisor-start']);
+});
+
+test('P1/P4 bootstrap cannot activate while its exact startup fence is held', async t => {
+  const f = await fixture(t);
+  await f.supervisor.emit('session_shutdown');
+  const id = 'b936e2c9-9e87-42de-9837-9b38f2a7dd0d';
+  const paneId = 'w-new:p1';
+  const startPath = join(f.root, `supervisor-start-${id}.json`);
+  const fencing = join(f.root, `supervisor-start-${id}.lock`);
+  const attempt = { id, status: 'start-requested', cwd: f.root, pane: { pane_id: paneId } };
+  await atomicJson(startPath, attempt);
+  await atomicJson(join(f.root, 'supervisor-start-pending.json'), { token: id });
+  await writeFile(fencing, '{}');
+  const prior = process.env.PI_CONTINUATION_SUPERVISOR_START;
+  let bootstrap;
+  try {
+    process.env.PI_CONTINUATION_SUPERVISOR_START = id;
+    bootstrap = f.native(paneId);
+  } finally {
+    if (prior === undefined) delete process.env.PI_CONTINUATION_SUPERVISOR_START;
+    else process.env.PI_CONTINUATION_SUPERVISOR_START = prior;
+  }
+  await assert.rejects(bootstrap.emit('session_start', { reason: 'startup' }), { code: 'EEXIST' });
+  assert.equal(bootstrap.continuation.supervisor.active, false);
+  assert.deepEqual(await readJson(startPath), attempt);
+  await assert.rejects(readJson(join(f.root, 'supervisor.lock')), { code: 'ENOENT' });
 });
 
 test('P1/P4 an existing supervisor lock still prevents startup if its state is missing', async t => {
