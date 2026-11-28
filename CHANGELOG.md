@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.12] - 2026-11-28
+
+- A definitive Herdr busy rejection at supervisor startup is recorded when the readiness window expires, so it no longer blocks the next explicit `/start-implementation`. Startup activation and refusal share an attempt fence. Old records without proof and ambiguous outcomes still require inspection.
+
 ## [0.7.11] - 2026-11-28
 
 - On Linux and macOS, `/start-implementation` waits out a transient Herdr busy rejection when launching the first supervisor. It retries only on the original pane when Herdr rejected the start before sending input. Lost responses and previously held attempts are not replayed or cleared.
