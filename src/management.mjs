@@ -10,6 +10,7 @@ import { withWorkerHandoff } from './ownership.mjs';
 import { unresolvedStartupForWorker } from './delegation.mjs';
 import { setScopePaused, stopWorker } from './policy.mjs';
 import { displayName, workerStatus } from './status.mjs';
+import { readPrerequisite } from './prerequisites.mjs';
 import { diagnostics } from './diagnostics.mjs';
 import { deliveryFields, reviewFixPreferenceGuidance, readDeliveryPreferences,
   saveDeliveryPreferences, readAssignmentDeliveryPreferences,
@@ -80,15 +81,17 @@ export async function managementSnapshot(root, socketPath, ctx) {
     const agent = live.agents.find(a => a.pane_id === binding.paneId);
     const pane = live.panes?.find(p => p.pane_id === binding.paneId);
     const current = sameOccupant(agent, binding);
-    let observation, observationError;
+    let observation, observationError, prerequisite, prerequisiteError;
     try { observation = await readObservation(root, binding.workerId); }
     catch (error) { observationError = error.code ?? 'UNEXPECTED'; }
+    try { prerequisite = await readPrerequisite(root, binding); }
+    catch { prerequisiteError = true; }
     let status = workerStatus(state, binding, agent, observation);
     if (!binding.stopped && !current)
       status = { label: pane || agent ? 'Session changed' : 'Pane closed', kind: 'unavailable' };
     else if (!binding.stopped && !running)
       status = { label: 'Supervisor unavailable', kind: 'unavailable' };
-    workers.push({ binding, agent, observation, observationError, current,
+    workers.push({ binding, agent, observation, observationError, prerequisite, prerequisiteError, current,
       name: displayName(current ? agent : undefined, 'Worker', pane?.label), status });
   }
   return { state, live, running, workers,
@@ -182,6 +185,9 @@ function details(view, row, reviewerRecoveryReason) {
       'Cause/time unavailable for this retained error hold; inspect the worker session before clearing it.',
     ] : []),
     ...(row.observationError ? ['Observation unavailable; inspect the retained report'] : []),
+    ...(row.prerequisiteError ? ['File-wait record unavailable; inspect before continuing'] : []),
+    ...(row.prerequisite?.status === 'waiting' ?
+      [`Waiting for task files: ${row.prerequisite.files.join(', ')}. Supply them and name the path in this worker pane.`] : []),
     `Nudges spent: ${view.state.budgets[binding.workerId]?.count ?? 0}`,
     `Session: ${binding.sessionId}`, `Worker: ${binding.workerId}`,
     `Pane: ${binding.paneId}`, `Checkpoint: ${binding.checkpoint}`,

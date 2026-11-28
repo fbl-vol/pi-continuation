@@ -15,6 +15,7 @@ import { abandonLaunchApproval, abandonLaunchAssignment, archiveLaunchNotices, c
   endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, recordAssignmentOutcome, spawnPath,
   startRetainedAssignment, supervisorPendingPath, supervisorStartPath, withSupervisorStartupFence } from './delegation.mjs';
 import { attentionContent } from './attention.mjs';
+import { readPrerequisite } from './prerequisites.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
 import { createAnnotations } from './annotations.mjs';
 import { checkWorkerHandoff, withWorkerHandoff } from './ownership.mjs';
@@ -111,6 +112,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       return { refusal: 'Stale report or stop ID; use current attention, not this old request. No action accepted.' };
     if (observation.hold || observation.outcome === 'approval') return { refusal: heldReport };
     if (observation.taskQuestion) return { refusal: 'This exact report is waiting for an owner task-question answer.' };
+    if ((await readPrerequisite(root, binding))?.status === 'waiting')
+      return { refusal: 'This worker is waiting for named task files, not a Return to supervision action.' };
     if (observation.outcome !== 'completed')
       return { refusal: 'Report is not a successfully completed eligible turn. No action accepted; inspect the worker.' };
     return { observation };
@@ -211,7 +214,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           stop = await readObservation(root, id);
           if (stop.session?.id !== binding.sessionId || !stop.stop ||
               !['completed', 'approval', 'aborted', 'error'].includes(stop.outcome)) continue;
-          if (stop.outcome === 'completed' && (stop.taskQuestion || !isSettled(agent) || agent.completion_seq == null)) continue;
+          if (stop.outcome === 'completed' && (stop.taskQuestion || !isSettled(agent) || agent.completion_seq == null ||
+              (!stop.hold && (await readPrerequisite(root, binding))?.status === 'waiting'))) continue;
         }
         if (stop.outcome === 'blocked' ? !state.blocked[id].handled : state.handled[id] !== stop.stop)
           result.push({ id, stop });
@@ -1225,6 +1229,9 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
               if (!observation) {
                 observation = await readObservation(root, args.workerId);
                 if (observation.session?.id !== binding.sessionId) observation = undefined;
+                if (observation?.outcome === 'completed' && !observation.hold &&
+                    (await readPrerequisite(root, binding))?.status === 'waiting')
+                  return 'This worker is waiting for named task files, not a Return to supervision action.';
               }
             }
           } else {

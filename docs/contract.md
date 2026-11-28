@@ -83,6 +83,18 @@ settles the question without a replay. A generic prose request, approval prompt,
 review selection, or change of scope is not a task question and does not use
 this picker. A task answer grants no approval or new authority.
 
+A manually supervised worker can use `continuation_wait_for_files` after completing
+unrelated approved work, when every remaining step needs the named checkout
+files. The extension records the wait without pausing supervision or spending a
+nudge. To supply the missing input, put the files in the checkout and mention a
+requested relative path in a normal reply in that worker pane. After that turn
+settles successfully, the extension verifies all requested paths resolve to
+readable files inside the checkout, records supply against the new stop, and
+lets ordinary supervision reassess. Unrelated replies, synthetic input, partial
+supply, native approval holds, and independent scope pauses are not bypassed.
+This does not verify the contents of a file, recover a prior generic pause, or
+cover prerequisites other than checkout files. Use matching extension versions.
+
 For legacy or unsubmitted waits, the confirmed own-session
 `/continuation` → **Release this owner decision wait** records a durable release
 fence after the user has supplied the decision; it does not flush pending notices.

@@ -2212,6 +2212,49 @@ async function decisionFixture(t, findings, options) {
   return { f, owner, ownerId, writer, writerId };
 }
 
+for (const scenario of ['supplied', 'retry', 'synthetic input', 'approval']) test(`P3/P4 manual worker file wait: ${scenario}`, async t => {
+  const f = await fixture(t);
+  await f.workerStart();
+  const id = f.workerId();
+  const path = join(f.root, `prerequisite-${id}.json`);
+  await f.worker.emit('agent_start');
+  await f.worker.tool('continuation_wait_for_files', { files: ['marriage.txt', 'burial.txt'] });
+  if (scenario === 'retry') {
+    await f.worker.emit('agent_end');
+    await f.worker.emit('agent_start');
+  }
+  f.worker.assistant('Independent work is done. Please supply marriage.txt and burial.txt.');
+  await f.worker.emit('agent_settled');
+  const original = await readJson(path);
+  assert.equal(original.status, 'waiting');
+  assert.equal((await f.state()).workers[id].paused, false);
+  const reply = async (source, text, prompt = false) => {
+    await f.worker.emit('input', { source, text });
+    f.worker.user(text);
+    await f.worker.emit('before_agent_start', { messageType: 'user', prompt: text });
+    await f.worker.emit('agent_start');
+    if (prompt) { await f.worker.emit('ui_prompt_start'); await f.worker.emit('ui_prompt_end'); }
+    f.worker.assistant('Supply noted.');
+    await f.worker.emit('agent_settled');
+  };
+  await writeFile(join(f.root, 'marriage.txt'), 'synthetic scan');
+  await reply('interactive', 'I added marriage.txt.');
+  assert.deepEqual(await readJson(path), original);
+  await writeFile(join(f.root, 'burial.txt'), 'synthetic scan');
+  await reply('interactive', 'Unrelated task note.');
+  assert.deepEqual(await readJson(path), original);
+  await reply(scenario === 'synthetic input' ? 'extension' : 'interactive', 'I added burial.txt.', scenario === 'approval');
+  if (scenario === 'supplied' || scenario === 'retry') {
+    const observed = await f.observation();
+    assert.deepEqual(await readJson(path), { ...original, status: 'supplied', suppliedStop: observed.stop });
+    assert.equal(observed.hold, false);
+  } else {
+    assert.deepEqual(await readJson(path), original);
+    assert.equal((await f.observation()).hold, scenario === 'approval');
+  }
+  assert.deepEqual(f.worker.messages, []);
+});
+
 test('P3/P4 an approval in the writer turn cannot become a task-question picker', async t => {
   const f = await fixture(t);
   await f.worker.command('start-implementation', 'Implement the synthetic question fixture.');
