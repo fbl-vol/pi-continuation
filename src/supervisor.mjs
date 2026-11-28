@@ -9,7 +9,7 @@ import { sameOccupant, snapshot, isSettled, request as herdrRequest } from './he
 import { observe } from './subscription.mjs';
 import { sendAction, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
-  ownerRolloverBlocker, selectedReviewFinding, validReviewFindings } from './contracts.mjs';
+  ownerRolloverBlocker, selectedReviewFinding, validReviewFindings, validTaskQuestion, matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
 import { abandonLaunchApproval, abandonLaunchAssignment, archiveLaunchNotices, closeLaunchAssignment,
   endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, recordAssignmentOutcome, spawnPath,
@@ -110,6 +110,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         !observation.stop || observation.stop !== stop)
       return { refusal: 'Stale report or stop ID; use current attention, not this old request. No action accepted.' };
     if (observation.hold || observation.outcome === 'approval') return { refusal: heldReport };
+    if (observation.taskQuestion) return { refusal: 'This exact report is waiting for an owner task-question answer.' };
     if (observation.outcome !== 'completed')
       return { refusal: 'Report is not a successfully completed eligible turn. No action accepted; inspect the worker.' };
     return { observation };
@@ -210,7 +211,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           stop = await readObservation(root, id);
           if (stop.session?.id !== binding.sessionId || !stop.stop ||
               !['completed', 'approval', 'aborted', 'error'].includes(stop.outcome)) continue;
-          if (stop.outcome === 'completed' && (!isSettled(agent) || agent.completion_seq == null)) continue;
+          if (stop.outcome === 'completed' && (stop.taskQuestion || !isSettled(agent) || agent.completion_seq == null)) continue;
         }
         if (stop.outcome === 'blocked' ? !state.blocked[id].handled : state.handled[id] !== stop.stop)
           result.push({ id, stop });
@@ -336,6 +337,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   };
   const wake = async ctx => {
     await isolateUnavailable();
+    await parkTaskQuestions();
     await deliverQueuedDecisions(ctx);
     await flushNotices();
     await advanceQueuedAssignments(ctx);
@@ -558,6 +560,90 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     else delete state.ownerWaits[sourceWorkerId];
   }
 
+  function questionEndpoints(owner, writer, live) {
+    return active() && subscriptionLive && state.acceptStarts && !state.paused &&
+      owner?.role === 'owner' && !owner.paused && !owner.stopped &&
+      writer && !writer.paused && !writer.stopped &&
+      !state.routes[owner.route]?.paused && !state.routes[writer.route]?.paused &&
+      !state.inflight[writer.workerId] && writer.recipient?.id === owner.coordinatorId &&
+      writer.recipient.sessionId === owner.sessionId && writer.recipient.sessionFile === owner.sessionFile &&
+      sameOccupant(live.agents.find(agent => agent.pane_id === owner.paneId), owner) &&
+      live.agents.some(agent => sameOccupant(agent, writer) && isSettled(agent));
+  }
+
+  async function parkTaskQuestions() {
+    if (!active() || !subscriptionLive || state.paused || !lastSnapshot) return;
+    let changed = false;
+    for (const [ownerId, wait] of Object.entries(state.ownerWaits)) {
+      const owner = state.workers[ownerId];
+      const writerIds = wait.kind === 'child' ? wait.children :
+        wait.taskQuestion && !wait.decisionId ? [wait.taskQuestion.writerId] : [];
+      for (const id of writerIds) {
+        const writer = state.workers[id];
+        if (!questionEndpoints(owner, writer, lastSnapshot) || !writer.delegationId) continue;
+        const observed = await deliveryRecord('observation', id);
+        if (observed?.outcome !== 'completed' || observed.hold || observed.bootstrapPending || !uuid(observed.stop) ||
+            observed.session?.id !== writer.sessionId || observed.session.file !== writer.sessionFile ||
+            typeof observed.session.leaf !== 'string') continue;
+        const children = wait.taskQuestion?.children ?? wait.children;
+        if (wait.taskQuestion) {
+          if (observed.stop === wait.taskQuestion.stop) continue;
+          state.ownerWaits[ownerId] = { kind: 'child', children };
+          changed = true;
+        }
+        if (!validTaskQuestion(observed.taskQuestion) || unresolvedDecisionAtStop(state.dispositions[id], observed.stop) ||
+            await hasSentReceipt(observed.taskQuestion.id)) continue;
+        const spawn = await deliveryRecord('spawn', writer.delegationId);
+        if (spawn?.role !== 'writer' || spawn.status !== 'dispatched' || spawn.workerId !== id ||
+            spawn.parentWorkerId !== ownerId || spawn.child?.sessionId !== writer.sessionId ||
+            spawn.child.sessionFile !== writer.sessionFile) continue;
+        const question = { ...observed.taskQuestion, writerId: id, stop: observed.stop, leaf: observed.session.leaf, children };
+        state.ownerWaits[ownerId] = { kind: 'user', id: question.id, taskQuestion: question };
+        changed = true;
+        break;
+      }
+    }
+    if (changed) await commit();
+  }
+
+  function finishTaskQuestion(ownerId, question) {
+    state.ownerWaits[ownerId] = { kind: 'child', children: question.children };
+  }
+
+  async function submitTaskQuestion(owner, request) {
+    const refused = { accepted: false, message: 'The exact task question is unavailable, changed, or paused. No answer sent.' };
+    const wait = state.ownerWaits[owner.workerId];
+    const question = wait?.taskQuestion;
+    if (!question || wait.decisionId || !uuid(request.decision)) return refused;
+    const capture = await deliveryRecord('question-input', request.decision);
+    if (capture?.id !== request.decision || capture.waitId !== question.id || capture.workerId !== owner.workerId ||
+        capture.ownerToken !== state.ownerToken || capture.session?.id !== owner.sessionId ||
+        capture.session.file !== owner.sessionFile || !question.options.includes(capture.answer)) return refused;
+    const writer = state.workers[question.writerId];
+    const live = await snapshot(socketPath);
+    if (promptActive || !questionEndpoints(owner, writer, live)) return refused;
+    const observed = await readObservation(root, question.writerId);
+    const observedOwner = await readObservation(root, owner.workerId);
+    if (!matchesTaskQuestion(observed, writer, question) || observedOwner.hold ||
+        observedOwner.session.id !== owner.sessionId || observedOwner.session.file !== owner.sessionFile ||
+        observedOwner.session.leaf !== capture.session.leaf || observedOwner.version !== capture.version ||
+        unresolvedDecisionAtStop(state.dispositions[writer.workerId], question.stop)) return refused;
+    const intent = { id: wait.id, status: 'sending', type: 'task-question-answer', ownerToken: state.ownerToken,
+      workerId: writer.workerId, stop: question.stop, sourceWorkerId: owner.workerId, answer: capture.answer,
+      captureId: capture.id, ownerLeaf: capture.session.leaf, ownerVersion: capture.version };
+    wait.decisionId = intent.id;
+    question.sendOwnerToken = intent.ownerToken;
+    await commit();
+    try {
+      await claim(join(root, `intent-${intent.id}.json`), intent);
+      await deliverWorkerAction({ id: intent.id, workerId: intent.workerId,
+        ownerToken: intent.ownerToken, stop: intent.stop });
+    } catch { return { accepted: false, message: 'Answer delivery unconfirmed; the question is retained. Do not resend.' }; }
+    finishTaskQuestion(owner.workerId, question);
+    await commit();
+    return { accepted: true };
+  }
+
   async function recoverSentActions() {
     for (const [workerId, pending] of Object.entries(state.inflight)) {
       if (!state.workers[workerId] || !await hasSentReceipt(pending.id)) continue;
@@ -572,6 +658,22 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     for (const [sourceId, wait] of Object.entries(state.ownerWaits)) {
       if (wait.kind !== 'user' || !wait.id || wait.id !== wait.decisionId || !await hasSentReceipt(wait.id)) continue;
       const intent = await deliveryRecord('intent', wait.id);
+      if (wait.taskQuestion) {
+        const q = wait.taskQuestion;
+        const owner = state.workers[sourceId], writer = state.workers[q.writerId];
+        const capture = await deliveryRecord('question-input', intent?.captureId);
+        if (owner?.role === 'owner' && writer?.recipient && intent?.id === wait.id &&
+            intent.type === 'task-question-answer' && intent.status === 'sending' &&
+            capture?.id === intent.captureId && capture.waitId === wait.id && capture.workerId === sourceId &&
+            capture.ownerToken === intent.ownerToken && capture.answer === intent.answer && capture.version === intent.ownerVersion &&
+            capture.session?.id === owner.sessionId && capture.session.file === owner.sessionFile &&
+            capture.session.leaf === intent.ownerLeaf &&
+            intent.sourceWorkerId === sourceId && intent.workerId === q.writerId && intent.stop === q.stop &&
+            intent.ownerToken === q.sendOwnerToken && q.options.includes(intent.answer) && writer.recipient.id === owner.coordinatorId &&
+            writer.recipient.sessionId === owner.sessionId && writer.recipient.sessionFile === owner.sessionFile)
+          finishTaskQuestion(sourceId, q);
+        continue;
+      }
       if (intent?.id !== wait.id || intent.type !== 'owner-decision' || intent.status !== 'sending' ||
           intent.sourceWorkerId !== sourceId || !uuid(intent.stop) || !uuid(intent.evidence?.stop) ||
           !uuid(intent.ownerToken)) continue;
@@ -604,7 +706,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     if (!uuid(captureId)) return refuse('No exact native decision capture');
     const decision = await readJson(join(root, `decision-input-${captureId}.json`));
     const wait = state.ownerWaits[owner.workerId];
-    if (!uuid(wait?.id) || wait.kind !== 'user' || (queued ? queued !== wait.queuedDecision : !!wait.decisionId) ||
+    if (!uuid(wait?.id) || wait.kind !== 'user' || wait.taskQuestion || (queued ? queued !== wait.queuedDecision : !!wait.decisionId) ||
         decision.waitId !== wait.id ||
         decision.id !== captureId || decision.workerId !== owner.workerId || decision.coordinatorId !== owner.coordinatorId ||
         decision.sessionId !== owner.sessionId || decision.sessionFile !== owner.sessionFile ||
@@ -731,8 +833,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       try { return await submitOwnerDecision(worker, request.decision); }
       catch { return { accepted: false, message: 'Decision evidence unavailable or commit uncertain; inspect the exact wait before proceeding' }; }
     }
+    if (request.kind === 'task-question-answer') return submitTaskQuestion(worker, request);
     if (request.kind === 'resume-user') {
-      if (state.ownerWaits[request.workerId]?.kind !== 'user' || state.ownerWaits[request.workerId].decisionId)
+      if (state.ownerWaits[request.workerId]?.kind !== 'user' || state.ownerWaits[request.workerId].decisionId ||
+          state.ownerWaits[request.workerId].taskQuestion)
         return { accepted: false };
       await acknowledgeWaitingOwner(request.workerId);
       state.ownerWaits[request.workerId] = { kind: 'released',
@@ -761,6 +865,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       state.ownerWaits[request.workerId] = { kind: 'child', children: [...new Set(request.children)] };
     } else return { accepted: false };
     await commit();
+    if (request.kind === 'child') await parkTaskQuestions();
     if (request.kind === 'child' || request.kind === 'settled-user') await flushNotices();
     return { accepted: true };
   });

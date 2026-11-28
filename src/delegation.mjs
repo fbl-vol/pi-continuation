@@ -2387,7 +2387,10 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
             'Create the PR only where authorized after verification. After actual independent review and all applicable delivery obligations, ' +
             'use continuation_assignment_delivered with the final revision and concrete outcomes. Do not treat a writer report or an unverified fix as delivery. ' +
             'Send no assignment notices to the brainstorming session.\n' + delegationInstructions :
-            `Approved delegation scope:\n${grant.scope}\n\nRole: ${ticket.role}.\n${delegationInstructions}\n\nAssignment:\n${ticket.task}`;
+            `Approved delegation scope:\n${grant.scope}\n\nRole: ${ticket.role}.\n${delegationInstructions}` +
+            (ticket.role === 'writer' ? '\nIf an in-scope task choice genuinely needs the user, use continuation_writer_question ' +
+              'and finish the turn. Do not use it for approval, permission or scope changes.' : '') +
+            `\n\nAssignment:\n${ticket.task}`;
           await worker.dispatchDelegated(ctx, ticket, message);
           return { accepted: true, id: ticket.id };
         }

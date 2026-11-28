@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { Type } from 'typebox';
 import { access, lstat, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicJson, atomicText, claim, defaultRoot, ensureRoot, readJson } from './store.mjs';
@@ -11,7 +13,7 @@ import { receive } from './receiver.mjs';
 import { currentSession } from './session.mjs';
 import { readyWorkerRegistration } from './bindings.mjs';
 import { commitReady } from './registration.mjs';
-import { SCHEMA_VERSION, MAX_FINAL_REPLY_BYTES, readObservation, readSupervisor, isId } from './contracts.mjs';
+import { SCHEMA_VERSION, MAX_FINAL_REPLY_BYTES, readObservation, readSupervisor, isId, validTaskQuestion } from './contracts.mjs';
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
 import { guardPromptUI } from './prompt-guard.mjs';
 
@@ -54,7 +56,8 @@ function currentHeldReport(prior, ctx, version, session) {
 
 export function bindObservation(pi, { root = defaultRoot(), socketPath = process.env.HERDR_SOCKET_PATH,
   paneId = process.env.HERDR_PANE_ID, launchGuard = () => false, promptScope,
-  reviewCurrentReports = false, legacyWorkerCommand = false, isInterrupt = data => data === '\u001b' } = {}) {
+  reviewCurrentReports = false, legacyWorkerCommand = false, isInterrupt = data => data === '\u001b',
+  isQuestionShortcut = () => false } = {}) {
   let worker;
   let preparing;
   let starting = false;
@@ -206,8 +209,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       if (preparing) { preparing.interrupted = true; stopVersion++; return; }
       // Native dialog keys reach this hook too. Our own confirmation must not
       // fence itself; Escape and concurrent external UI still interrupt it.
-      if (prompts?.confirming && !isInterrupt(data)) return;
-      if (!worker) return;
+      if (prompts?.confirming && (!isInterrupt(data) || (taskPicker && isInterrupt(data)))) return;
+      if (!worker || (worker.role === 'owner' && questionShortcut && !prompts?.blocked && isQuestionShortcut(data))) return;
       const submittingMenu = data === '\r' && ctx.ui.getEditorText?.().trim() === '/continuation';
       if (hold && (!worker.managedInput || !isInterrupt(data))) {
         if (data === '\r') {
@@ -244,6 +247,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     stopVersion++;
     void observe({ session: currentSession(ctx), outcome: 'approval', stop: null }, ctx);
   };
+  let taskPicker = false;
+  let questionShortcut = false;
   const promptsFor = ctx => {
     if (!prompts) {
       promptUI = ctx.ui;
@@ -649,12 +654,36 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     }
   };
 
+  let taskQuestion;
+  pi.registerTool({
+    name: 'continuation_writer_question', label: 'Ask the assignment owner a task question',
+    description: 'Ask one necessary multiple-choice question about how to perform the already-approved assignment. ' +
+      'Only the delegated writer can use this. Do not use it to seek permission, expand scope, approve review findings, ' +
+      'or bypass a native prompt. After requesting it, finish the turn without doing the work that depends on the answer.',
+    parameters: Type.Object({ prompt: Type.String({ maxLength: 300 }),
+      options: Type.Array(Type.String({ maxLength: 100 }), { minItems: 2, maxItems: 6 }) }),
+    async execute(_id, args, _signal, _update, ctx) {
+      const session = currentSession(ctx);
+      const binding = worker;
+      if (!binding?.delegationId || binding.role || binding.sessionId !== session.id || binding.sessionFile !== session.file)
+        throw new Error('Requires the exact delegated writer');
+      const spawn = await readJson(spawnPath(root, binding.delegationId));
+      if (spawn.role !== 'writer' || spawn.status !== 'dispatched' || spawn.workerId !== binding.workerId ||
+          worker !== binding || !isDeepStrictEqual(currentSession(ctx), session) || taskQuestion || hold || promptsFor(ctx).blocked)
+        throw new Error('Requires the exact unheld delegated writer and one question');
+      const question = { id: randomUUID(), prompt: args.prompt, options: args.options };
+      if (!validTaskQuestion(question)) throw new Error('Give one short question and two to six distinct choices');
+      taskQuestion = { binding, question };
+      return { content: [{ type: 'text', text: 'Question staged. Finish your turn; await the exact owner’s answer.' }] };
+    },
+  });
   pi.on('before_agent_start', (event) => {
     if (initialPending && worker === initialPending.worker && !hold &&
         stopVersion === initialPending.version && event.messageType === 'user' &&
         event.prompt === initialPending.message) initialPending.matched = true;
   });
   pi.on('agent_start', async (_event, ctx) => {
+    taskQuestion = undefined;
     let delegatedReceipt;
     if (initialPending && worker === initialPending.worker && initialPending.matched &&
         stopVersion === initialPending.version && !hold) {
@@ -674,6 +703,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       { id: delegatedReceipt.id, status: 'sent' });
   });
   pi.on('agent_settled', async (event, ctx) => {
+    const question = taskQuestion;
+    taskQuestion = undefined;
     if (!worker || ctx.mode !== 'tui') return;
     if (initialPending) {
       clearTimeout(initialPending.timer);
@@ -695,6 +726,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     try {
       const stopped = stopObservation(ctx, event.aborted, hold, stopVersion, previousAssistantId);
       if (stopped.outcome === 'approval') hold = true;
+      if (question?.binding === worker && stopped.outcome === 'completed' && !hold)
+        stopped.taskQuestion = question.question;
       await observe(stopped, ctx);
     } catch (error) { worker = undefined; report('observe settled turn', error, ctx); }
   });
@@ -779,6 +812,18 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     },
     selectManagement(ctx, title, choices) { return promptsFor(ctx).select(title, choices); },
     inputDecision(ctx, title) { return promptsFor(ctx).input(title); },
+    setTaskQuestionShortcut(enabled) { questionShortcut = enabled; },
+    async restoreTaskQuestionDraft(ctx) {
+      const report = commandReport;
+      if (!typingNotSubmitted || !report || ctx.ui.getEditorText?.() !== '') return;
+      const evidence = this.launchEvidence(ctx);
+      if (evidence) await this.finishDecisionCommand(ctx, evidence);
+    },
+    async selectTaskQuestion(ctx, title, choices) {
+      taskPicker = true;
+      try { return await promptsFor(ctx).select(title, choices); }
+      finally { taskPicker = false; }
+    },
     async finishDecisionCommand(ctx, evidence) {
       // Do not clear a real hold, only the exact provisional typing fence for this command.
       const typing = this.launchEvidence(ctx);

@@ -299,7 +299,8 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
             worker.hold && view.own.observation?.hold ? ['Clear this session hold'] : []),
           ...(view.own?.current && ['idle', 'done'].includes(view.own.agent?.agent_status) &&
             view.own.binding.role === 'owner' &&
-            view.state.ownerWaits?.[view.own.binding.workerId]?.kind === 'user' ?
+            view.state.ownerWaits?.[view.own.binding.workerId]?.kind === 'user' &&
+            !view.state.ownerWaits[view.own.binding.workerId].taskQuestion ?
             [...(view.state.ownerWaits[view.own.binding.workerId].id &&
               !view.state.ownerWaits[view.own.binding.workerId].decisionId ? ['Submit owner decision'] : []),
             ...(!view.state.ownerWaits[view.own.binding.workerId].decisionId ? ['Release this owner decision wait'] : [])] : []),

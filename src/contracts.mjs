@@ -51,6 +51,24 @@ function format(record, supervisor = false) {
   return record.schemaVersion;
 }
 
+export function validTaskQuestion(question) {
+  const text = (value, max) => typeof value === 'string' && !!value.trim() &&
+    value === value.trim() && !/[\x00-\x1f\x7f]/.test(value) && Buffer.byteLength(value) <= max;
+  return object(question) && isId(question.id) && text(question.prompt, 300) &&
+    Array.isArray(question.options) && question.options.length >= 2 && question.options.length <= 6 &&
+    question.options.every(option => text(option, 100) && option.toLowerCase() !== 'answer later') &&
+    new Set(question.options).size === question.options.length;
+}
+
+export function matchesTaskQuestion(observed, writer, question) {
+  return observed?.outcome === 'completed' && !observed.hold && !observed.bootstrapPending &&
+    observed.stop === question.stop && observed.session.leaf === question.leaf &&
+    observed.session.id === writer.sessionId && observed.session.file === writer.sessionFile &&
+    validTaskQuestion(observed.taskQuestion) && observed.taskQuestion.id === question.id &&
+    observed.taskQuestion.prompt === question.prompt && observed.taskQuestion.options.length === question.options.length &&
+    observed.taskQuestion.options.every((option, index) => option === question.options[index]);
+}
+
 export function validReviewFindings(findings) {
   return Array.isArray(findings) && findings.length > 0 && findings.length <= 10 &&
     findings.every(finding => typeof finding === 'string' && finding.trim() &&
@@ -115,6 +133,13 @@ export function decodeSupervisor(record) {
           wait.stop !== undefined) ||
         (wait.id !== undefined && (wait.kind !== 'user' || !isId(wait.id))) ||
         (wait.findings !== undefined && (wait.kind !== 'user' || !wait.id || !validReviewFindings(wait.findings))) ||
+        (wait.taskQuestion !== undefined && (wait.kind !== 'user' || wait.findings || wait.queuedDecision ||
+          !validTaskQuestion(wait.taskQuestion) || wait.id !== wait.taskQuestion.id ||
+          !isId(wait.taskQuestion.writerId) || !isId(wait.taskQuestion.stop) ||
+          !Array.isArray(wait.taskQuestion.children) || !wait.taskQuestion.children.includes(wait.taskQuestion.writerId) ||
+          wait.taskQuestion.children.some(child => !isId(child)) || typeof wait.taskQuestion.leaf !== 'string' ||
+          (wait.taskQuestion.sendOwnerToken !== undefined ? !isId(wait.taskQuestion.sendOwnerToken) || wait.decisionId !== wait.id :
+            wait.decisionId !== undefined))) ||
         (wait.decisionId !== undefined && (!wait.id || !isId(wait.decisionId))) ||
         (wait.queuedDecision !== undefined && (!wait.findings || wait.decisionId !== wait.id ||
           !object(wait.queuedDecision) || !isId(wait.queuedDecision.captureId) ||

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readJson, atomicJson, claim } from './store.mjs';
 import { currentSession } from './session.mjs';
 import { listenJson, ownerAlive } from './ipc.mjs';
-import { ownerDecisionEvidence, readSupervisor, readObservation, isId } from './contracts.mjs';
+import { ownerDecisionEvidence, readSupervisor, readObservation, isId, matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics } from './diagnostics.mjs';
 import { withWorkerHandoff } from './ownership.mjs';
 import { spawnPath } from './delegation.mjs';
@@ -34,8 +34,25 @@ export async function accept(root, worker, action, ctx, pi, stopVersion = () => 
   }
 }
 
-async function currentDecision(root, state, binding, intent, stop) {
+async function currentDecision(root, state, binding, intent, observed) {
+  if (intent.type === 'task-question-answer') {
+    const owner = state.workers[intent.sourceWorkerId];
+    const wait = state.ownerWaits[intent.sourceWorkerId];
+    const question = wait?.taskQuestion;
+    if (owner?.role !== 'owner' || owner.paused || owner.stopped || state.routes[owner.route]?.paused ||
+        !binding || binding.recipient?.id !== owner.coordinatorId || binding.recipient.sessionId !== owner.sessionId ||
+        binding.recipient.sessionFile !== owner.sessionFile || !question || wait.decisionId !== intent.id ||
+        question.id !== intent.id || question.writerId !== binding.workerId || intent.workerId !== binding.workerId ||
+        question.sendOwnerToken !== intent.ownerToken || intent.stop !== question.stop || !question.options.includes(intent.answer) ||
+        state.inflight[binding.workerId] || unresolvedDecisionAtStop(state.dispositions[binding.workerId], question.stop) ||
+        !matchesTaskQuestion(observed, binding, question)) return false;
+    const ownerReport = await readObservation(root, owner.workerId);
+    return !ownerReport.hold && ownerReport.session.id === owner.sessionId && ownerReport.session.file === owner.sessionFile &&
+      ownerReport.session.leaf === intent.ownerLeaf && ownerReport.version === intent.ownerVersion;
+  }
+  if (observed.taskQuestion) return false;
   if (intent.type !== 'owner-decision') return true;
+  const stop = observed.stop;
   const owner = state.workers[intent.sourceWorkerId];
   const wait = state.ownerWaits[intent.sourceWorkerId];
   return owner?.role === 'owner' && !owner.paused && !state.routes[owner.route]?.paused &&
@@ -57,7 +74,7 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
     return { accepted: false, reason: 'delegated assignment requires inspection' };
   if (JSON.stringify(binding?.handoff) !== JSON.stringify(handoff) ||
       observation.version !== version || observation.hold || isHeld() ||
-      !await ownerAlive(root, owner.token) || !await currentDecision(root, state, binding, intent, observation.stop))
+      !await ownerAlive(root, owner.token) || !await currentDecision(root, state, binding, intent, observation))
     return { accepted: false, reason: 'stop changed or supervisor unavailable' };
   // Persist the one-use receipt, then recheck current state and stop generation.
   // The final eligibility check and message injection have no intervening await.
@@ -85,7 +102,7 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
   const latestObservation = await readObservation(root, worker.workerId);
   const delegatedReady = !worker.delegationId ||
     (await readJson(spawnPath(root, worker.delegationId))).status === 'dispatched';
-  if (!delegatedReady || !await currentDecision(root, latest, latest.workers[worker.workerId], intent, latestObservation.stop) ||
+  if (!delegatedReady || !await currentDecision(root, latest, latest.workers[worker.workerId], intent, latestObservation) ||
       JSON.stringify(latest.workers?.[worker.workerId]?.handoff) !== JSON.stringify(handoff) ||
       latest.paused || latest.routes?.[binding.route]?.paused !== false ||
       latest.workers?.[worker.workerId]?.paused !== false || latest.ownerToken !== owner.token ||
@@ -95,7 +112,9 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
       !ctx.isIdle() || currentSession(ctx).leaf !== session.leaf || isHeld() || stopVersion() !== version) {
     return { accepted: false, reason: 'session changed after receipt' };
   }
-  const content = intent.type === 'owner-decision' ?
+  const content = intent.type === 'task-question-answer' ?
+    `Answer to your exact task question (action ${action.id}). Use it only within the existing approved assignment; ` +
+    `it grants no new approval or scope.\n\n${intent.answer}` : intent.type === 'owner-decision' ?
     `Decision submitted in your exact coordinating owner pane (action ${action.id}). Apply only the selected scope within the existing assignment. ` +
     `Do not infer missing selections or bypass independent review. If the selection is unclear, report it without editing.\n\n${intent.answer}` :
     `Continue the already approved assignment from your existing checkpoint. Do not bypass pauses, approvals, or review requirements. Action ${action.id}.`;
