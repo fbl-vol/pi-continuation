@@ -1774,11 +1774,44 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     sessionFile: spawn.child.sessionFile, status: spawn.status };
 }
 
+export const supervisorPendingPath = root => join(root, 'supervisor-start-pending.json');
+export const supervisorStartPath = (root, id) => join(root, `supervisor-start-${id}.json`);
+
+// Bootstrap must publish its activation intent under the same fence that
+// commits no-submit proof. An older bootstrap never used this fence, so an
+// older start-requested record cannot be retired based on pane absence.
+export async function withSupervisorStartupFence(root, id, operation) {
+  const path = join(root, `supervisor-start-${id}.lock`);
+  const token = randomUUID();
+  await claim(path, { token });
+  try { return await operation(); }
+  finally { await release(path, token); }
+}
+
+async function recoverRefusedSupervisor(root, cwd, allowed, parallelChat) {
+  const pendingPath = supervisorPendingPath(root);
+  const pending = await optionalRecord(pendingPath);
+  if (pending === undefined) return;
+  const id = pending?.token;
+  const blocked = () => refuse(`Supervisor startup ${id ?? 'unknown'} is unresolved; inspect before launching an owner`);
+  if (!isId(id) || !isId(pending.parent) || typeof pending.scope !== 'string' || parallelChat) blocked();
+  const path = supervisorStartPath(root, id);
+  const attempt = await optionalRecord(path);
+  if (attempt?.id !== id || attempt.status !== 'start-refused' || attempt.failure !== 'agent_pane_busy' ||
+      attempt.parent?.sessionId !== pending.parent || attempt.scope !== pending.scope || attempt.cwd !== cwd ||
+      attempt.sessionId !== undefined || attempt.sessionFile !== undefined) blocked();
+  await withSupervisorStartupFence(root, id, async () => {
+    if (!isDeepStrictEqual(await optionalRecord(path), attempt) ||
+        !isDeepStrictEqual(await optionalRecord(pendingPath), pending) || !allowed()) blocked();
+    await release(pendingPath, id);
+  });
+}
+
 async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
   await ensureRoot(root);
   const id = randomUUID();
-  const pendingPath = join(root, 'supervisor-start-pending.json');
-  const path = join(root, `supervisor-start-${id}.json`);
+  const pendingPath = supervisorPendingPath(root);
+  const path = supervisorStartPath(root, id);
   if (!allowed() || !sameSession(currentSession(ctx), parent))
     refuse('Planning session changed before supervisor creation');
   try { await claim(pendingPath, { token: id, parent: parent.sessionId, scope }); }
@@ -1789,6 +1822,7 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
   }
   const intent = { id, parent, scope, cwd: await realpath(ctx.cwd), status: 'workspace-requested' };
   await claim(path, intent);
+  let recordedRefusal = false;
   try {
     if (!allowed() || !sameSession(currentSession(ctx), parent))
       refuse('Planning session changed before supervisor creation');
@@ -1799,7 +1833,20 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
     if (created.type !== 'workspace_created' || !pane?.pane_id || !pane.terminal_id ||
         pane.workspace_id !== created.workspace?.workspace_id || pane.workspace_id === parent.workspaceId)
       refuse('Supervisor space creation identity uncertain');
-    await atomicJson(path, { ...intent, status: 'start-requested', pane });
+    const starting = { ...intent, status: 'start-requested', pane };
+    await atomicJson(path, starting);
+    let rejectedBusy = false;
+    const readinessExpired = async () => {
+      if (!rejectedBusy) refuse('Supervisor shell did not become ready');
+      await withSupervisorStartupFence(root, id, async () => {
+        if (!isDeepStrictEqual(await optionalRecord(path), starting) || (await optionalRecord(pendingPath))?.token !== id)
+          refuse('Supervisor startup evidence changed; nothing retired');
+        await atomicJson(path, { ...starting, status: 'start-refused', failure: 'agent_pane_busy' });
+        await release(pendingPath, id);
+      });
+      recordedRefusal = true;
+      refuse('Herdr did not start the supervisor because its shell stayed busy. No Pi input was sent; run the command again when the shell is ready.');
+    };
     const unixShell = process.platform === 'linux' || process.platform === 'darwin';
     const shellDeadline = performance.now() + 10000;
     const name = `pcs-${BigInt(`0x${id.replaceAll('-', '')}`).toString(36)}`;
@@ -1814,7 +1861,7 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
           refuse('Supervisor shell identity or readiness unavailable');
         if (!(info.shell_pid > 0 && info.foreground_process_group_id === info.shell_pid &&
               info.foreground_processes?.length === 1 && info.foreground_processes[0].pid === info.shell_pid)) {
-          if (performance.now() >= shellDeadline) refuse('Supervisor shell did not become ready');
+          if (performance.now() >= shellDeadline) return await readinessExpired();
           await delay(150);
           continue;
         }
@@ -1827,7 +1874,7 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
         refuse('Supervisor pane changed before Pi startup');
       if (!allowed() || !sameSession(currentSession(ctx), parent))
         refuse('Planning session changed before supervisor startup');
-      if (unixShell && performance.now() >= shellDeadline) refuse('Supervisor shell did not become ready');
+      if (unixShell && performance.now() >= shellDeadline) return await readinessExpired();
       try {
         started = await request(socketPath, 'agent.start', { name, kind: 'pi',
           pane_id: pane.pane_id, args: [], timeout_ms: 30000 }, { timeoutMs: 35000 });
@@ -1835,7 +1882,9 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
       } catch (error) {
         // Herdr rejects busy before submitting any input. Lost replies and all
         // other errors may have effects and must retain the existing fence.
-        if (error.code !== 'agent_pane_busy' || !unixShell || performance.now() >= shellDeadline) throw error;
+        if (error.code !== 'agent_pane_busy') throw error;
+        rejectedBusy = true;
+        if (!unixShell || performance.now() >= shellDeadline) return await readinessExpired();
         await delay(150);
       }
     }
@@ -1861,6 +1910,7 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
     }
     refuse('Supervisor identity or readiness could not be verified');
   } catch (error) {
+    if (recordedRefusal) throw error;
     throw new Error(`Supervisor startup ${id} held for inspection (${error.message}); do not retry under another scope`);
   }
 }
@@ -1925,11 +1975,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
       (!worker.hold || (commandEvidence && isDeepStrictEqual(worker.launchEvidence(ctx), commandEvidence))) &&
       !worker.promptBlocked && currentSession(ctx).leaf === session.leaf;
     const cwd = await realpath(ctx.cwd);
-    let pending;
-    try { pending = await readJson(join(root, 'supervisor-start-pending.json')); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (pending !== undefined)
-      refuse(`Supervisor startup ${pending?.token ?? 'unknown'} is unresolved; inspect before launching an owner`);
+    await recoverRefusedSupervisor(root, cwd, allowed, parallelChat);
     let state;
     try { state = await readSupervisor(root); }
     catch (error) { if (error.code !== 'ENOENT') throw error; state = newSupervisor(); }
