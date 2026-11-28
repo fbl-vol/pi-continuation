@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.11] - 2026-11-28
+
+- On Linux and macOS, `/start-implementation` waits out a transient Herdr busy rejection when launching the first supervisor. It retries only on the original pane when Herdr rejected the start before sending input. Lost responses and previously held attempts are not replayed or cleared.
+
 ## [0.7.10] - 2026-11-27
 
 - Ordinary Pi now exposes `/start-implementation` for launching work and `/continuation` for management. Worker, supervisor, coordinator, owner decision, and delegation controls remain available in the menu.
