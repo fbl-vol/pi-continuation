@@ -2212,13 +2212,17 @@ async function decisionFixture(t, findings, options) {
   return { f, owner, ownerId, writer, writerId };
 }
 
-for (const scenario of ['supplied', 'synthetic input', 'approval']) test(`P3/P4 manual worker file wait: ${scenario}`, async t => {
+for (const scenario of ['supplied', 'retry', 'synthetic input', 'approval']) test(`P3/P4 manual worker file wait: ${scenario}`, async t => {
   const f = await fixture(t);
   await f.workerStart();
   const id = f.workerId();
   const path = join(f.root, `prerequisite-${id}.json`);
   await f.worker.emit('agent_start');
   await f.worker.tool('continuation_wait_for_files', { files: ['marriage.txt', 'burial.txt'] });
+  if (scenario === 'retry') {
+    await f.worker.emit('agent_end');
+    await f.worker.emit('agent_start');
+  }
   f.worker.assistant('Independent work is done. Please supply marriage.txt and burial.txt.');
   await f.worker.emit('agent_settled');
   const original = await readJson(path);
@@ -2240,7 +2244,7 @@ for (const scenario of ['supplied', 'synthetic input', 'approval']) test(`P3/P4 
   await reply('interactive', 'Unrelated task note.');
   assert.deepEqual(await readJson(path), original);
   await reply(scenario === 'synthetic input' ? 'extension' : 'interactive', 'I added burial.txt.', scenario === 'approval');
-  if (scenario === 'supplied') {
+  if (scenario === 'supplied' || scenario === 'retry') {
     const observed = await f.observation();
     assert.deepEqual(await readJson(path), { ...original, status: 'supplied', suppliedStop: observed.stop });
     assert.equal(observed.hold, false);

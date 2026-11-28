@@ -17,7 +17,7 @@ import { isSettled, request, sameOccupant, snapshot } from './herdr.mjs';
 import { listenJson, ownerAlive, sendAction, supportsAssignmentAbandonment } from './ipc.mjs';
 
 const exec = promisify(execFile);
-async function checkoutRoot(cwd) {
+export async function checkoutRoot(cwd) {
   const { stdout } = await exec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'],
     { timeout: 2500, maxBuffer: 8192, windowsHide: true });
   return realpath(stdout.trim());

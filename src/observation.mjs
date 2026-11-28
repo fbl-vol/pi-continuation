@@ -4,7 +4,7 @@ import { Type } from 'typebox';
 import { access, lstat, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicJson, atomicText, claim, defaultRoot, ensureRoot, readJson } from './store.mjs';
-import { delegatedStart, delegationAuthority, requireDelegationParent, spawnPath } from './delegation.mjs';
+import { checkoutRoot, delegatedStart, delegationAuthority, requireDelegationParent, spawnPath } from './delegation.mjs';
 import { sameOccupant, isSettled, snapshot } from './herdr.mjs';
 import { ownerAlive, sendAction } from './ipc.mjs';
 import { managedCheckpointPath, managedCheckpointText } from './checkpoint.mjs';
@@ -672,7 +672,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           binding.sessionId !== session.id || binding.sessionFile !== session.file || !validPrerequisiteFiles(files))
         throw new Error('Requires an exact unheld manual worker and distinct checkout-relative file paths');
       const previous = await readPrerequisite(root, binding);
-      const present = await Promise.all(files.map(file => inputFilePresent(binding.cwd, file)));
+      const checkout = await checkoutRoot(binding.cwd);
+      const present = await Promise.all(files.map(file => inputFilePresent(checkout, file)));
       if (previous?.status === 'waiting' || stagedPrerequisites || present.some(Boolean) || worker !== binding ||
           stopVersion !== version || hold || promptsFor(ctx).blocked || !isDeepStrictEqual(currentSession(ctx), session))
         throw new Error('A wait is already pending or the paths are not all missing; inspect before waiting');
@@ -703,6 +704,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     },
   });
   pi.on('before_agent_start', (event) => {
+    // New prompts replace staged waits; low-level retries of this prompt do not.
+    stagedPrerequisites = undefined;
     prerequisiteTurn = event.messageType === 'user' && event.prompt === inputForPrerequisites?.text ? inputForPrerequisites : undefined;
     inputForPrerequisites = undefined;
     if (initialPending && worker === initialPending.worker && !hold &&
@@ -710,7 +713,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         event.prompt === initialPending.message) initialPending.matched = true;
   });
   pi.on('agent_start', async (_event, ctx) => {
-    taskQuestion = stagedPrerequisites = undefined;
+    taskQuestion = undefined;
     let delegatedReceipt;
     if (initialPending && worker === initialPending.worker && initialPending.matched &&
         stopVersion === initialPending.version && !hold) {
@@ -761,8 +764,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         const binding = worker;
         const prior = await readPrerequisite(root, binding);
         const files = prior?.status === 'waiting' ? prior.files : staged?.files;
-        const supplied = prior?.status === 'waiting' && namesPrerequisite(userInput?.text, files) &&
-          (await Promise.all(files.map(file => inputFilePresent(binding.cwd, file)))).every(Boolean);
+        const checkout = prior?.status === 'waiting' && namesPrerequisite(userInput?.text, files) &&
+          await checkoutRoot(binding.cwd).catch(() => undefined);
+        const supplied = checkout && (await Promise.all(files.map(file => inputFilePresent(checkout, file)))).every(Boolean);
         if (worker !== binding || stopVersion !== stopped.version || hold || promptsFor(ctx).blocked ||
             !isDeepStrictEqual(currentSession(ctx), stopped.session)) return;
         if (supplied) {

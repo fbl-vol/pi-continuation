@@ -65,7 +65,8 @@ class Model(BaseHTTPRequestHandler):
             else:
                 answer = SCANS_SUPPLIED
         elif self.server.file_prerequisite and 'Continue the already approved assignment' in last_json:
-            command = 'touch looked-up.txt' if SCANS_SUPPLIED in json.dumps(messages) else 'touch index.txt'
+            prefix = '../' if self.server.file_prerequisite == 'nested' else ''
+            command = f'touch {prefix}looked-up.txt' if SCANS_SUPPLIED in json.dumps(messages) else f'touch {prefix}index.txt'
             tool = ('bash', dict(command=command))
         elif self.server.file_prerequisite and last.get('tool_call_id') == 'fixture-bash':
             if SCANS_SUPPLIED in json.dumps(messages):
@@ -73,6 +74,13 @@ class Model(BaseHTTPRequestHandler):
             else:
                 tool = ('continuation_wait_for_files', dict(files=['marriage.txt', 'burial.txt']))
         elif self.server.file_prerequisite and last.get('tool_call_id') == 'fixture-continuation_wait_for_files':
+            if self.server.file_prerequisite == 'retry' and not self.server.file_retry_sent:
+                self.server.file_retry_sent = True
+                self.send_response(503)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"Service unavailable","type":"server_error"}}')
+                return
             answer = 'The independent index is done. Please supply marriage.txt and burial.txt.'
         elif self.server.writer_task_question and writer and not attention:
             tool = ('continuation_writer_question', dict(prompt='Which format should the export use?', options=['YAML', 'JSON']))
@@ -299,7 +307,11 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             until('isolated server socket', lambda: (config/'herdr.sock').exists())
             ws = cli('workspace', 'create', '--label', 'Startup fixture', '--cwd', str(work))
             supervisor = ws['root_pane']['pane_id']
-            planner = cli('pane', 'split', supervisor, '--direction', 'down', '--cwd', str(work))['pane']['pane_id']
+            worker_cwd = work
+            if model.file_prerequisite == 'nested':
+                worker_cwd = work/'subdirectory'
+                worker_cwd.mkdir()
+            planner = cli('pane', 'split', supervisor, '--direction', 'down', '--cwd', str(worker_cwd))['pane']['pane_id']
             panes.extend([supervisor, planner])
             def shell_alone(pane):
                 info = cli('pane', 'process-info', '--pane', pane)['process_info']
@@ -369,6 +381,13 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('independent index then exact file wait', lambda: (work/'index.txt').exists() and wait_path.exists())
                 waiting = json.loads(wait_path.read_text())
                 assert waiting['status'] == 'waiting' and waiting['files'] == ['marriage.txt', 'burial.txt']
+                if model.file_prerequisite == 'retry':
+                    assert model.file_retry_sent
+                    entries = [json.loads(line) for line in Path(binding['sessionFile']).read_text().splitlines()]
+                    calls = [block for entry in entries if entry.get('message', {}).get('role') == 'assistant'
+                             for block in entry['message']['content'] if block.get('type') == 'toolCall'
+                             and block.get('name') == 'continuation_wait_for_files']
+                    assert len(calls) == 1
                 assert not state()['workers'][worker_id]['paused']
                 for file, text in [('marriage.txt', 'I added marriage.txt.'), ('burial.txt', 'Unrelated fixture message.')]:
                     (work/file).write_text('Synthetic scan\n')
@@ -1137,7 +1156,7 @@ if __name__ == '__main__':
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
     parser.add_argument('--command-picker', action='store_true', help='inspect the ordinary Pi slash autocomplete')
     parser.add_argument('--read-only-menu', action='store_true', help='verify Close restores a parked report but Escape still interrupts')
-    parser.add_argument('--file-prerequisite', choices=['supply', 'approval'], help='exercise a manual worker file wait in native Pi')
+    parser.add_argument('--file-prerequisite', choices=['supply', 'approval', 'nested', 'retry'], help='exercise a manual worker file wait in native Pi')
     parser.add_argument('--reviewer-recovery', action='store_true', help='recover only reviewer delegation in the surviving owner')
     parser.add_argument('--owner-decision', action='store_true', help='submit a single decision in the exact owner pane')
     parser.add_argument('--owner-decision-negative', action='store_true', help='verify native pause and Escape refusal')
@@ -1158,6 +1177,7 @@ if __name__ == '__main__':
         model.allow_response = threading.Event()
         model.allow_writer = threading.Event()
         model.file_prerequisite = args.file_prerequisite
+        model.file_retry_sent = False
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
         model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()
