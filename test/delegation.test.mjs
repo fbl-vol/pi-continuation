@@ -2212,6 +2212,28 @@ async function decisionFixture(t, findings, options) {
   return { f, owner, ownerId, writer, writerId };
 }
 
+test('P3/P4 an approval in the writer turn cannot become a task-question picker', async t => {
+  const f = await fixture(t);
+  await f.worker.command('start-implementation', 'Implement the synthetic question fixture.');
+  const owner = f.children[0].native;
+  const ownerId = (await f.attempt()).workerId;
+  const writerId = (await owner.spawn(task)).details.workerId;
+  const writer = f.children[1].native;
+  await owner.wait({ kind: 'child', children: [writerId] });
+  await writer.emit('agent_start');
+  await writer.tool('continuation_writer_question', { prompt: 'Which format?', options: ['YAML', 'JSON'] });
+  await writer.emit('ui_prompt_start');
+  await writer.emit('ui_prompt_end');
+  writer.assistant('The writer still requires approval.');
+  await writer.emit('agent_settled');
+  await f.supervisorCommand('status');
+  const observation = await readJson(join(f.root, `observation-${writerId}.json`));
+  assert.equal(observation.hold, true);
+  assert.equal(observation.taskQuestion, undefined);
+  assert.deepEqual((await f.state()).ownerWaits[ownerId], { kind: 'child', children: [writerId] });
+  assert.deepEqual(writer.messages, []);
+});
+
 test('owner chat keeps the pending question on clarification or synthetic input and relays one exact finding', async t => {
   let beforeResult;
   const { f, owner, ownerId, writer, writerId } = await decisionFixture(t, ['Correct the index.', 'Correct the label.'], {

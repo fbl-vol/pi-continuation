@@ -71,6 +71,18 @@ when the supervisor restarts before committing the result. An `accepted`, missin
 or mismatched receipt leaves the fence intact and cannot be retried through the
 legacy path. Use matching extension versions in participating sessions.
 
+A delegated writer can use `continuation_writer_question` to ask one bounded
+multiple-choice question about already-approved work. The exact settled writer
+report and existing owner child wait identify the question. Pi opens a native
+picker in the owner pane without changing Herdr focus; a draft or another
+prompt prevents it from opening. **Answer later** is the default, and Escape
+also defers without answering. Use **Ctrl+Shift+Y** in that owner pane to reopen
+a deferred question. A selection is sent only to the exact writer with the
+matching unheld report and without lifting any scope pause. A `sent` receipt
+settles the question without a replay. A generic prose request, approval prompt,
+review selection, or change of scope is not a task question and does not use
+this picker. A task answer grants no approval or new authority.
+
 For legacy or unsubmitted waits, the confirmed own-session
 `/continuation` → **Release this owner decision wait** records a durable release
 fence after the user has supplied the decision; it does not flush pending notices.

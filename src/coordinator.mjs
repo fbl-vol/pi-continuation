@@ -7,7 +7,8 @@ import { Type } from 'typebox';
 import { atomicJson, ensureRoot, defaultRoot, claim, readJson } from './store.mjs';
 import { listenJson, ownerAlive, sendAction } from './ipc.mjs';
 import { currentSession } from './session.mjs';
-import { ownerDecisionEvidence, ownerRolloverBlocker, readSupervisor, readObservation, selectedReviewFinding } from './contracts.mjs';
+import { ownerDecisionEvidence, ownerRolloverBlocker, readSupervisor, readObservation, selectedReviewFinding,
+  matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics } from './diagnostics.mjs';
 import { snapshot, sameOccupant, isSettled } from './herdr.mjs';
 import { pinnedCheckpoint, coordinatorCandidate } from './bindings.mjs';
@@ -27,6 +28,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
   let chatInput;
   let chatTurn;
   let deliveryOutcome;
+  let pickerTimer, stopPickerInput, pickerContext, pickingQuestion = false, deferredQuestion, lastPickerKey = 0;
   const exactOwner = (state, ctx) => {
     const session = currentSession(ctx);
     return Object.values(state.workers).find(w => w.role === 'owner' &&
@@ -103,11 +105,85 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       try { await ownerRequest(ctx, 'settled-user'); }
       catch (error) { report('settle owner release', error, ctx); }
     } else selectionTurn = false;
+    scheduleQuestionPicker(ctx);
   });
   pi.on('ui_prompt_start', () => { uiPromptActive = true; });
-  pi.on('ui_prompt_end', () => { uiPromptActive = false; });
+  pi.on('ui_prompt_end', (_event, ctx) => { uiPromptActive = false; scheduleQuestionPicker(ctx); });
+
+  function scheduleQuestionPicker(ctx) {
+    if (!ctx || coordinator?.role !== 'owner' || pickingQuestion) return;
+    clearTimeout(pickerTimer);
+    pickerTimer = setTimeout(() => void showTaskQuestion(ctx).catch(error => report('show task question', error)),
+      Math.max(0, 250 - (Date.now() - lastPickerKey)));
+    pickerTimer.unref?.();
+  }
+
+  async function showTaskQuestion(ctx, reopen = false) {
+    if (pickingQuestion || ctx.mode !== 'tui' || coordinator?.role !== 'owner') return;
+    pickingQuestion = true;
+    let opened = false;
+    try {
+      const session = currentSession(ctx);
+      const record = coordinator;
+      const idle = () => coordinator === record && isDeepStrictEqual(currentSession(ctx), session) &&
+        ctx.isIdle() && !humanPending && !uiPromptActive && !decisionUI.promptBlocked && ctx.ui.getEditorText?.() === '';
+      const state = await readSupervisor(root);
+      const owner = exactOwner(state, ctx);
+      const wait = state.ownerWaits[owner?.workerId];
+      const question = wait?.taskQuestion;
+      const writer = state.workers[question?.writerId];
+      if (coordinator !== record || !isDeepStrictEqual(currentSession(ctx), session)) return;
+      const deferred = question && !wait.decisionId && deferredQuestion === question.id;
+      decisionUI.setTaskQuestionShortcut(!!deferred);
+      ctx.ui.setStatus?.('continuation-question', deferred ? 'Writer question: Ctrl+Shift+Y to answer' : undefined);
+      if (!question || wait.decisionId || !writer || (deferred && !reopen) || !idle() || !state.acceptStarts || state.paused ||
+          owner.paused || writer.paused || owner.stopped || writer.stopped || state.routes[owner.route]?.paused ||
+          state.routes[writer.route]?.paused) return;
+      await decisionUI.restoreTaskQuestionDraft(ctx);
+      const observed = await readObservation(root, writer.workerId);
+      const live = await snapshot(socketPath);
+      const current = await readSupervisor(root);
+      if (!idle() || decisionUI.hold || !matchesTaskQuestion(observed, writer, question) ||
+          current.ownerToken !== state.ownerToken || !isDeepStrictEqual(current.ownerWaits[owner.workerId], wait) ||
+          !live.agents.some(agent => sameOccupant(agent, owner)) ||
+          !live.agents.some(agent => sameOccupant(agent, writer) && isSettled(agent))) return;
+      const version = decisionUI.interactionVersion;
+      opened = true;
+      const answer = await decisionUI.selectTaskQuestion(ctx, `Writer question: ${question.prompt}`,
+        ['Answer later', ...question.options]);
+      deferredQuestion = question.id;
+      decisionUI.setTaskQuestionShortcut(true);
+      ctx.ui.setStatus?.('continuation-question', 'Writer question: Ctrl+Shift+Y to answer');
+      const stillCurrent = () => idle() && !decisionUI.hold && decisionUI.interactionVersion === version;
+      if (!question.options.includes(answer) || !stillCurrent()) return;
+      const id = randomUUID();
+      await claim(join(root, `question-input-${id}.json`), { id, waitId: question.id, workerId: owner.workerId,
+        ownerToken: state.ownerToken, session, version, answer });
+      if (!stillCurrent()) return;
+      const result = await sendAction(root, { type: 'owner-wait', kind: 'task-question-answer', decision: id,
+        workerId: owner.workerId, coordinatorId: owner.coordinatorId, sessionId: owner.sessionId,
+        sessionFile: owner.sessionFile }, 'supervisor', { timeoutMs: 15000 });
+      if (result.accepted) {
+        decisionUI.setTaskQuestionShortcut(false);
+        ctx.ui.setStatus?.('continuation-question', undefined);
+      }
+      ctx.ui.notify(result.accepted ? 'Task answer sent to the existing writer.' : result.message ?? 'No answer delivered.',
+        result.accepted ? 'info' : 'warning');
+    } finally {
+      pickingQuestion = false;
+      if (opened) scheduleQuestionPicker(ctx);
+    }
+  }
+  pi.registerShortcut?.('ctrl+shift+y', { description: 'Answer a deferred writer question in its exact owner pane',
+    async handler(ctx) {
+      if (pickerContext && isDeepStrictEqual(currentSession(ctx), currentSession(pickerContext)))
+        await showTaskQuestion(pickerContext, true);
+    } });
   function watchRollover(ctx) {
     if (blockerWatcher || coordinator?.role !== 'owner') return;
+    pickerContext = ctx;
+    stopPickerInput = ctx.ui.onTerminalInput?.(() => { lastPickerKey = Date.now(); scheduleQuestionPicker(ctx); });
+    scheduleQuestionPicker(ctx);
     const check = async () => {
       const record = coordinator;
       if (!record) return;
@@ -123,7 +199,10 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       } catch { /* Missing/transient state is not a new blocker. */ }
     };
     blockerWatcher = watch(root, { persistent: false }, (_event, name) => {
-      if (name?.toString() === 'supervisor.json') void check();
+      if (name?.toString() === 'supervisor.json') {
+        void check();
+        scheduleQuestionPicker(ctx);
+      }
     });
     blockerWatcher.on('error', error => report('observe rollover blocker', error));
     void check();
@@ -347,7 +426,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     const owner = Object.values(state.workers).find(w => w.role === 'owner' && w.coordinatorId === coordinator?.id &&
       w.paneId === paneId && w.sessionId === session.id && w.sessionFile === session.file);
     const wait = state.ownerWaits[owner?.workerId];
-    if (wait?.kind !== 'user' || !wait.id || wait.decisionId)
+    if (wait?.kind !== 'user' || !wait.id || wait.decisionId || wait.taskQuestion)
       throw new Error('No fresh pending decision; inspect any earlier submission, or use explicit recovery for legacy waits');
     if (state.paused || owner.paused || state.routes[owner.route]?.paused)
       throw new Error('Owner supervision is paused');
@@ -375,6 +454,9 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     generation++; coordinator = undefined; releaseInput = false; selectionTurn = false;
     chatInput = chatTurn = deliveryOutcome = undefined;
     blockerWatcher?.close(); blockerWatcher = undefined; lastBlocker = undefined;
+    stopPickerInput?.(); stopPickerInput = pickerContext = undefined;
+    clearTimeout(pickerTimer); deferredQuestion = undefined;
+    decisionUI?.setTaskQuestionShortcut(false);
     await close?.(); close = undefined;
   });
   return { registerManual,

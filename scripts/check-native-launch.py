@@ -40,7 +40,11 @@ class Model(BaseHTTPRequestHandler):
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
-        if self.server.retained_rollover and attention:
+        if self.server.writer_task_question and writer and not attention:
+            tool = ('continuation_writer_question', dict(prompt='Which format should the export use?', options=['YAML', 'JSON']))
+        elif self.server.writer_task_question and last.get('tool_call_id') == 'fixture-continuation_writer_question':
+            answer = 'I need your choice of YAML or JSON before finishing the export.'
+        elif self.server.retained_rollover and attention:
             text = last['content']
             if isinstance(text, list):
                 text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
@@ -86,7 +90,7 @@ class Model(BaseHTTPRequestHandler):
             tool = ('continuation_owner_wait', wait)
         # Keep the writer working while the owner settles; keep the existing
         # pre-response assertion of the exact owner startup receipt as well.
-        gate = (self.server.allow_recovery if (self.server.owner_decision and attention) or
+        gate = (self.server.allow_recovery if ((self.server.owner_decision or self.server.writer_task_question) and attention) or
                 'Recovery fixture task' in json.dumps(last) else
                 self.server.allow_writer if writer else self.server.allow_response)
         if not gate.wait(55):
@@ -609,6 +613,61 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             until('owner turn settled', lambda: json.loads(observation_path.read_text())['outcome'] == 'completed')
             settled_owner = json.loads(state_path.read_text())['workers'][attempt['workerId']]
             assert not settled_owner['paused'], settled_owner
+            if model.writer_task_question:
+                owner_pane = owner['paneId']
+                cli('pane', 'send-text', owner_pane, 'Unsubmitted owner draft')
+                until('owner draft visible', lambda: 'Unsubmitted owner draft' in ' '.join(visible(owner_pane).split()))
+                model.allow_writer.set()
+                def get_question():
+                    wait = json.loads(state_path.read_text())['ownerWaits'][owner['workerId']]
+                    return wait.get('taskQuestion')
+                question = until('exact settled writer question recorded', get_question)
+                assert question['writerId'] == writer_attempt['workerId']
+                time.sleep(.6)
+                assert 'Writer question:' not in visible(owner_pane)
+                cli('pane', 'send-text', owner_pane, ' stays here')
+                until('draft remains editable', lambda: 'Unsubmitted owner draft stays here' in ' '.join(visible(owner_pane).split()))
+                cli('pane', 'send-keys', owner_pane, 'ctrl+u')
+                def picker_visible():
+                    screen = ' '.join(visible(owner_pane).split())
+                    return 'Writer question: Which format should the export use?' in screen and '→ Answer later' in screen
+                until('native task question opens automatically', picker_visible)
+                cli('pane', 'send-keys', owner_pane, 'esc')
+                until('deferred question shortcut displayed', lambda: 'Ctrl+Shift+Y' in visible(owner_pane))
+                time.sleep(.6)
+                assert get_question() == question and not picker_visible()
+                answer_receipt = state_dir/f"receipt-{question['id']}.json"
+                assert not answer_receipt.exists()
+                cli('pane', 'send-keys', owner_pane, 'ctrl+shift+y')
+                until('deferred question reopens without slash command', picker_visible)
+                if model.writer_task_question_paused:
+                    management_action(supervisor, 'Manual supervisor controls')
+                    select_menu(supervisor, 'Pause or activate a scope', first='Show supervisor status')
+                    select_menu(supervisor, 'Worker', first='Global')
+                    select_menu(supervisor, f"Writer · W123 · {writer_attempt['workerId']}",
+                                first=f"Owner · W123 · {owner['workerId']}")
+                    select_menu(supervisor, 'Pause', first='Pause')
+                    until('writer pause confirmation', lambda: 'pause worker?' in visible(supervisor))
+                    cli('agent', 'send-keys', supervisor, 'enter')
+                    until('writer independently paused', lambda:
+                          json.loads(state_path.read_text())['workers'][writer_attempt['workerId']]['paused'])
+                cli('pane', 'send-keys', owner_pane, 'down', 'enter')
+                if model.writer_task_question_paused:
+                    until('selection refused after pause', lambda: 'No answer sent' in ' '.join(visible(owner_pane).split()))
+                    assert get_question() == question and not answer_receipt.exists()
+                    assert json.loads(state_path.read_text())['workers'][writer_attempt['workerId']]['paused']
+                    assert 'Answer to your exact task question' not in Path(writer_binding['sessionFile']).read_text()
+                    print('Native writer question did not lift a separate writer pause or deliver an answer', flush=True)
+                    return
+                until('exact answer has a sent receipt', lambda: answer_receipt.exists() and
+                      json.loads(answer_receipt.read_text())['status'] == 'sent')
+                session_file = Path(writer_binding['sessionFile'])
+                until('exact writer journal has answer', lambda: 'it grants no new approval or scope.\\n\\nYAML' in session_file.read_text())
+                until('owner waits on same writer', lambda: json.loads(state_path.read_text())['ownerWaits'][owner['workerId']] ==
+                      {'kind': 'child', 'children': [writer_attempt['workerId']]})
+                assert session_file.read_text().count('Answer to your exact task question') == 1
+                print('Native writer question passed: draft deferred popup, Escape deferred, shortcut reopened, answer reached exact writer once', flush=True)
+                return
             if planner_queue:
                 before = json.loads(state_path.read_text())
                 for position, scope in enumerate(['Update the documentation', 'Verify the example'], 1):
@@ -1000,6 +1059,8 @@ if __name__ == '__main__':
     parser.add_argument('--owner-decision-negative', action='store_true', help='verify native pause and Escape refusal')
     parser.add_argument('--owner-chat', action='store_true', help='clarify, then select one finding via ordinary owner chat')
     parser.add_argument('--busy-writer-decision', action='store_true', help='submit one numbered finding while the exact writer is busy')
+    parser.add_argument('--writer-task-question', action='store_true', help='answer a writer task question in the native owner popup')
+    parser.add_argument('--writer-task-question-paused', action='store_true', help='verify an independent pause stops a picked task answer')
     parser.add_argument('--planner-queue', action='store_true', help='queue two ordinary-chat backlog entries without interrupting A')
     parser.add_argument('--parallel-assignment', action='store_true', help='launch in an explicitly authorized disposable alternate tree')
     parser.add_argument('--retained-rollover', action='store_true', help='close A explicitly and start queued B in both original sessions')
@@ -1012,6 +1073,8 @@ if __name__ == '__main__':
             ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         model.allow_response = threading.Event()
         model.allow_writer = threading.Event()
+        model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
+        model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
