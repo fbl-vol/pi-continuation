@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.13] - 2026-11-28
+
+- A delegated writer can ask a multiple-choice question about already-approved work. The native picker opens in the exact owner pane without a slash command or focus change. **Answer later** or Escape defers the question; **Ctrl+Shift+Y** reopens it. The selection goes to the same writer once without clearing approvals or independent pauses.
+
 ## [0.7.12] - 2026-11-28
 
 - A definitive Herdr busy rejection at supervisor startup is recorded when the readiness window expires, so it no longer blocks the next explicit `/start-implementation`. Startup activation and refusal share an attempt fence. Old records without proof and ambiguous outcomes still require inspection.
