@@ -144,6 +144,12 @@ a dedicated Herdr space, then verifies its exact native session and endpoint
 before creating an owner. A gracefully stopped supervisor can be replaced while
 retaining worker, route, notice and pause state; an unresolved lock or ambiguous
 native space/start effect remains held, never retried as another supervisor.
+A definite Herdr busy refusal before input submission is recorded without leaving
+an unresolved startup fence if the readiness window expires. For an older
+`start-requested` record with no activation and an absent exact pane and terminal,
+the native launch can ask once to retire the named attempt before continuing.
+It preserves startup history and does not replay the old attempt. Missing or
+changed evidence, an ownership lock, or a recorded activation still blocks.
 This is not automatic enrollment on package installation and does not waive
 user decisions, independent pauses or review holds. The v0.5.0 release still
 requires a running supervisor before owner launch.
