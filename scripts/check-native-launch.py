@@ -25,6 +25,9 @@ REVIEW_TASK = 'Read-only review of the synthetic fixture; reply without tools.'
 ANSWER = 'Native smoke acknowledgement.'
 ROLLOVER_REVIEW = 'Fixture independent reviewer: verified the committed fixture at exact HEAD.'
 ROLLOVER_PUSH = 'git push fixture HEAD:refs/heads/verified-a'
+MISSING_SCANS = 'Two source scans are missing: marriage.txt and burial.txt. The independent index is still unfinished.'
+SCANS_SUPPLIED = 'Both requested files are supplied. Checking and finishing the two lookups remains approved.'
+FILE_TASK_DONE = 'Finished the synthetic file task.'
 
 
 class Model(BaseHTTPRequestHandler):
@@ -40,7 +43,38 @@ class Model(BaseHTTPRequestHandler):
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
-        if self.server.writer_task_question and writer and not attention:
+        if self.server.file_prerequisite and attention:
+            text = last['content']
+            if isinstance(text, list):
+                text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
+            reports = json.loads(text.rsplit('\n\n', 1)[-1])
+            for report in reports:
+                reply = report.get('finalReply') or ''
+                if reply in (MISSING_SCANS, SCANS_SUPPLIED, FILE_TASK_DONE):
+                    action = 'acknowledge' if reply == FILE_TASK_DONE else 'resume'
+                    args = dict(workerId=report['id'], stop=report['stop'], action=action, evidence=reply)
+                    if action == 'acknowledge':
+                        args['reportHash'] = report['reportHash']
+                    tool = ('continuation_disposition', args)
+                    break
+        elif self.server.file_prerequisite and 'Fixture source inventory task' in last_json:
+            answer = MISSING_SCANS
+        elif self.server.file_prerequisite and 'Here are the two source scans' in last_json:
+            if self.server.file_prerequisite == 'approval':
+                tool = ('fixture_permission', {})
+            else:
+                answer = SCANS_SUPPLIED
+        elif self.server.file_prerequisite and 'Continue the already approved assignment' in last_json:
+            command = 'touch looked-up.txt' if SCANS_SUPPLIED in json.dumps(messages) else 'touch index.txt'
+            tool = ('bash', dict(command=command))
+        elif self.server.file_prerequisite and last.get('tool_call_id') == 'fixture-bash':
+            if SCANS_SUPPLIED in json.dumps(messages):
+                answer = FILE_TASK_DONE
+            else:
+                tool = ('continuation_wait_for_files', dict(files=['marriage.txt', 'burial.txt']))
+        elif self.server.file_prerequisite and last.get('tool_call_id') == 'fixture-continuation_wait_for_files':
+            answer = 'The independent index is done. Please supply marriage.txt and burial.txt.'
+        elif self.server.writer_task_question and writer and not attention:
             tool = ('continuation_writer_question', dict(prompt='Which format should the export use?', options=['YAML', 'JSON']))
         elif self.server.writer_task_question and last.get('tool_call_id') == 'fixture-continuation_writer_question':
             answer = 'I need your choice of YAML or JSON before finishing the export.'
@@ -212,6 +246,16 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
         subprocess.run(['git', 'init', '--bare', '-q', remote], cwd=target, env=env, check=True)
         subprocess.run(['git', 'remote', 'add', 'fixture', remote], cwd=target, env=env, check=True)
     model.task = TASK + (' in risk-analytics.' if nested else '')
+    if model.file_prerequisite == 'approval':
+        (profile/'extensions').mkdir()
+        (profile/'extensions/fixture-permission.js').write_text('''export default pi => pi.registerTool({
+          name: 'fixture_permission', label: 'Fixture permission', description: 'Probe an ordinary native approval.',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          async execute(_id, _args, _sig, _update, ctx) {
+            const allowed = await ctx.ui.confirm('Fixture permission?', 'This is unrelated to supplying files.');
+            return { content: [{ type: 'text', text: allowed ? 'Allowed' : 'Denied' }] };
+          }
+        });''')
     (profile/'settings.json').write_text(json.dumps(dict(packages=[str(package)], defaultProvider='fixture',
                                                        defaultModel='fixture', defaultThinkingLevel='off')))
     (profile/'models.json').write_text(json.dumps({'providers': {'fixture': {
@@ -309,6 +353,45 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             def join_supervision(pane):
                 management_action(pane, 'Join this session to supervision')
 
+            if model.file_prerequisite:
+                join_supervision(planner)
+                until('manual worker confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                def state():
+                    return json.loads(state_path.read_text())
+                binding = until('manual worker joined', lambda: next(iter(state()['workers'].values()), None))
+                worker_id = binding['workerId']
+                wait_path = state_dir/f'prerequisite-{worker_id}.json'
+                def observation():
+                    return json.loads((state_dir/f'observation-{worker_id}.json').read_text())
+                model.allow_response.set()
+                cli('agent', 'prompt', planner, 'Fixture source inventory task. Look up two scans and build an independent index.')
+                until('independent index then exact file wait', lambda: (work/'index.txt').exists() and wait_path.exists())
+                waiting = json.loads(wait_path.read_text())
+                assert waiting['status'] == 'waiting' and waiting['files'] == ['marriage.txt', 'burial.txt']
+                assert not state()['workers'][worker_id]['paused']
+                for file, text in [('marriage.txt', 'I added marriage.txt.'), ('burial.txt', 'Unrelated fixture message.')]:
+                    (work/file).write_text('Synthetic scan\n')
+                    previous = observation()['stop']
+                    cli('agent', 'prompt', planner, text)
+                    until('partial or unrelated user input completed', lambda:
+                          observation()['outcome'] == 'completed' and observation()['stop'] != previous)
+                    assert json.loads(wait_path.read_text()) == waiting and not (work/'looked-up.txt').exists()
+                cli('agent', 'prompt', planner, 'Here are the two source scans: marriage.txt and burial.txt.')
+                if model.file_prerequisite == 'approval':
+                    until('native permission has not been answered', lambda: 'Fixture permission?' in visible(planner)
+                          and observation().get('hold'))
+                    assert json.loads(wait_path.read_text()) == waiting and not (work/'looked-up.txt').exists()
+                    print('Native file supply does not answer an open permission prompt or clear the wait', flush=True)
+                    return
+                until('same worker continued after verified supply', lambda: (work/'looked-up.txt').exists())
+                supplied = json.loads(wait_path.read_text())
+                assert supplied['status'] == 'supplied' and supplied['stop'] == waiting['stop']
+                assert supplied['suppliedStop'] != waiting['stop'] and not state()['workers'][worker_id]['paused']
+                assert list(state()['workers']) == [worker_id]
+                assert Path(binding['sessionFile']).read_text().count('Continue the already approved assignment') == 2
+                print('Native file wait passed: independent work, partial and unrelated inputs refused, exact supply resumes once without Return', flush=True)
+                return
             if read_only_menu:
                 join_supervision(planner)
                 until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
@@ -1054,6 +1137,7 @@ if __name__ == '__main__':
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
     parser.add_argument('--command-picker', action='store_true', help='inspect the ordinary Pi slash autocomplete')
     parser.add_argument('--read-only-menu', action='store_true', help='verify Close restores a parked report but Escape still interrupts')
+    parser.add_argument('--file-prerequisite', choices=['supply', 'approval'], help='exercise a manual worker file wait in native Pi')
     parser.add_argument('--reviewer-recovery', action='store_true', help='recover only reviewer delegation in the surviving owner')
     parser.add_argument('--owner-decision', action='store_true', help='submit a single decision in the exact owner pane')
     parser.add_argument('--owner-decision-negative', action='store_true', help='verify native pause and Escape refusal')
@@ -1073,6 +1157,7 @@ if __name__ == '__main__':
             ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         model.allow_response = threading.Event()
         model.allow_writer = threading.Event()
+        model.file_prerequisite = args.file_prerequisite
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
         model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()

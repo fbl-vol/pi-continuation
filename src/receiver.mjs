@@ -8,6 +8,7 @@ import { diagnostics } from './diagnostics.mjs';
 import { withWorkerHandoff } from './ownership.mjs';
 import { spawnPath } from './delegation.mjs';
 import { unresolvedDecisionAtStop } from './policy.mjs';
+import { readPrerequisite } from './prerequisites.mjs';
 
 // Never start this listener without an explicitly registered native worker session.
 export function receive(root, worker, pi, context, stopVersion, isHeld, retain) {
@@ -74,6 +75,7 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
     return { accepted: false, reason: 'delegated assignment requires inspection' };
   if (JSON.stringify(binding?.handoff) !== JSON.stringify(handoff) ||
       observation.version !== version || observation.hold || isHeld() ||
+      (binding && (await readPrerequisite(root, binding))?.status === 'waiting') ||
       !await ownerAlive(root, owner.token) || !await currentDecision(root, state, binding, intent, observation))
     return { accepted: false, reason: 'stop changed or supervisor unavailable' };
   // Persist the one-use receipt, then recheck current state and stop generation.
@@ -102,7 +104,8 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
   const latestObservation = await readObservation(root, worker.workerId);
   const delegatedReady = !worker.delegationId ||
     (await readJson(spawnPath(root, worker.delegationId))).status === 'dispatched';
-  if (!delegatedReady || !await currentDecision(root, latest, latest.workers[worker.workerId], intent, latestObservation) ||
+  if (!delegatedReady || (await readPrerequisite(root, binding))?.status === 'waiting' ||
+      !await currentDecision(root, latest, latest.workers[worker.workerId], intent, latestObservation) ||
       JSON.stringify(latest.workers?.[worker.workerId]?.handoff) !== JSON.stringify(handoff) ||
       latest.paused || latest.routes?.[binding.route]?.paused !== false ||
       latest.workers?.[worker.workerId]?.paused !== false || latest.ownerToken !== owner.token ||

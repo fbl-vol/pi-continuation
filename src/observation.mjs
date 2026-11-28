@@ -16,6 +16,7 @@ import { commitReady } from './registration.mjs';
 import { SCHEMA_VERSION, MAX_FINAL_REPLY_BYTES, readObservation, readSupervisor, isId, validTaskQuestion } from './contracts.mjs';
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
 import { guardPromptUI } from './prompt-guard.mjs';
+import { prerequisitePath, readPrerequisite, validPrerequisiteFiles, inputFilePresent, namesPrerequisite } from './prerequisites.mjs';
 
 const replyText = entry => Array.isArray(entry?.message?.content) ? entry.message.content
   .filter(part => part?.type === 'text' && typeof part.text === 'string')
@@ -89,7 +90,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   const startReceiver = async ctx => {
     if (worker) closeReceiver = await connectReceiver(ctx, worker);
   };
+  let inputForPrerequisites, prerequisiteTurn, stagedPrerequisites;
   pi.on('input', (event, ctx) => {
+    inputForPrerequisites = event.source === 'interactive' ? { text: event.text, binding: worker } : undefined;
     if (event.source !== 'interactive' && event.source !== 'rpc') return;
     stopVersion++;
     if (preparing) preparing.interrupted = true;
@@ -656,6 +659,28 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
 
   let taskQuestion;
   pi.registerTool({
+    name: 'continuation_wait_for_files', label: 'Wait for missing task files',
+    description: 'Record exact missing checkout-relative files needed by already-approved work in a manual supervised worker. ' +
+      'Do any independent approved work first. Use only when no remaining approved step is actionable. ' +
+      'Finish the turn and tell the user which paths to supply in this pane. Never use for permission, a native approval, or review.',
+    parameters: Type.Object({ files: Type.Array(Type.String({ maxLength: 240 }), { minItems: 1, maxItems: 6 }) }),
+    async execute(_id, { files }, _signal, _update, ctx) {
+      const binding = worker;
+      const session = currentSession(ctx);
+      const version = stopVersion;
+      if (!binding || binding.role || binding.delegationId || hold || promptsFor(ctx).blocked ||
+          binding.sessionId !== session.id || binding.sessionFile !== session.file || !validPrerequisiteFiles(files))
+        throw new Error('Requires an exact unheld manual worker and distinct checkout-relative file paths');
+      const previous = await readPrerequisite(root, binding);
+      const present = await Promise.all(files.map(file => inputFilePresent(binding.cwd, file)));
+      if (previous?.status === 'waiting' || stagedPrerequisites || present.some(Boolean) || worker !== binding ||
+          stopVersion !== version || hold || promptsFor(ctx).blocked || !isDeepStrictEqual(currentSession(ctx), session))
+        throw new Error('A wait is already pending or the paths are not all missing; inspect before waiting');
+      stagedPrerequisites = { binding, files: [...files] };
+      return { content: [{ type: 'text', text: 'File wait staged. Finish the turn and ask for the named paths. Do not ask the user to clear or return supervision.' }] };
+    },
+  });
+  pi.registerTool({
     name: 'continuation_writer_question', label: 'Ask the assignment owner a task question',
     description: 'Ask one necessary multiple-choice question about how to perform the already-approved assignment. ' +
       'Only the delegated writer can use this. Do not use it to seek permission, expand scope, approve review findings, ' +
@@ -678,12 +703,14 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     },
   });
   pi.on('before_agent_start', (event) => {
+    prerequisiteTurn = event.messageType === 'user' && event.prompt === inputForPrerequisites?.text ? inputForPrerequisites : undefined;
+    inputForPrerequisites = undefined;
     if (initialPending && worker === initialPending.worker && !hold &&
         stopVersion === initialPending.version && event.messageType === 'user' &&
         event.prompt === initialPending.message) initialPending.matched = true;
   });
   pi.on('agent_start', async (_event, ctx) => {
-    taskQuestion = undefined;
+    taskQuestion = stagedPrerequisites = undefined;
     let delegatedReceipt;
     if (initialPending && worker === initialPending.worker && initialPending.matched &&
         stopVersion === initialPending.version && !hold) {
@@ -704,7 +731,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   });
   pi.on('agent_settled', async (event, ctx) => {
     const question = taskQuestion;
-    taskQuestion = undefined;
+    const staged = stagedPrerequisites;
+    const userInput = prerequisiteTurn;
+    taskQuestion = stagedPrerequisites = prerequisiteTurn = inputForPrerequisites = undefined;
     if (!worker || ctx.mode !== 'tui') return;
     if (initialPending) {
       clearTimeout(initialPending.timer);
@@ -728,7 +757,23 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       if (stopped.outcome === 'approval') hold = true;
       if (question?.binding === worker && stopped.outcome === 'completed' && !hold)
         stopped.taskQuestion = question.question;
-      await observe(stopped, ctx);
+      if (stopped.outcome === 'completed' && !hold && (staged?.binding === worker || userInput?.binding === worker)) {
+        const binding = worker;
+        const prior = await readPrerequisite(root, binding);
+        const files = prior?.status === 'waiting' ? prior.files : staged?.files;
+        const supplied = prior?.status === 'waiting' && namesPrerequisite(userInput?.text, files) &&
+          (await Promise.all(files.map(file => inputFilePresent(binding.cwd, file)))).every(Boolean);
+        if (worker !== binding || stopVersion !== stopped.version || hold || promptsFor(ctx).blocked ||
+            !isDeepStrictEqual(currentSession(ctx), stopped.session)) return;
+        if (supplied) {
+          await atomicJson(prerequisitePath(root, binding.workerId), { ...prior, status: 'supplied', suppliedStop: stopped.stop });
+        } else if (staged?.binding === binding && prior?.status !== 'waiting') {
+          const { workerId, sessionId, sessionFile, cwd } = binding;
+          await atomicJson(prerequisitePath(root, workerId), { workerId, sessionId, sessionFile, cwd,
+            files: staged.files, status: 'waiting', stop: stopped.stop });
+        }
+      }
+      if (stopped.version === stopVersion) await observe(stopped, ctx);
     } catch (error) { worker = undefined; report('observe settled turn', error, ctx); }
   });
   const clearHold = async ctx => {
