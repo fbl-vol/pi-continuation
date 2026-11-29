@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.14] - 2026-11-29
+
+- Manually supervised workers can wait for named checkout files without pausing supervision. After unrelated work is done, supplying all requested files and naming a requested path in the same pane lets supervision reassess without Clear or Return. File checks work from checkout subdirectories, waits survive Pi retries, and explicit pauses and approvals still apply.
+
 ## [0.7.13] - 2026-11-28
 
 - A delegated writer can ask a multiple-choice question about already-approved work. The native picker opens in the exact owner pane without a slash command or focus change. **Answer later** or Escape defers the question; **Ctrl+Shift+Y** reopens it. The selection goes to the same writer once without clearing approvals or independent pauses.
