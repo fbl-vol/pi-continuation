@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, open, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, rename, open, rm, stat, link } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -20,17 +20,19 @@ export async function readJson(path) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
-export async function atomicJson(path, value) {
-  return atomicText(path, JSON.stringify(value) + '\n');
+export async function atomicJson(path, value, options) {
+  return atomicText(path, JSON.stringify(value) + '\n', options);
 }
 
-export async function atomicText(path, text) {
+export async function atomicText(path, text, { exclusive = false } = {}) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     const file = await open(temporary, 'wx', 0o600);
     try { await file.writeFile(text); await file.sync(); }
     finally { await file.close(); }
-    await replaceFile(temporary, path);
+    // Publish the fully written record without replacing another owner's claim.
+    if (exclusive) await link(temporary, path);
+    else await replaceFile(temporary, path);
     await syncDirectory(dirname(path));
   } finally { await rm(temporary, { force: true }); }
 }

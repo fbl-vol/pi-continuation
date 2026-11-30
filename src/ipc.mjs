@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 
 export function workerEndpoint(root, id, platform = process.platform) {
   const rootId = createHash('sha256').update(root).digest('hex').slice(0, 16);
@@ -115,4 +115,20 @@ export async function supportsAssignmentAbandonment(root, token, historicalRevie
 export async function ownerAlive(root, token) {
   try { return await requestLine(workerEndpoint(root, 'supervisor'), token, 128, 1000) === token; }
   catch { return false; } // A liveness challenge cannot grant authority on failure.
+}
+
+// Called only while holding the dead supervisor's recovery claim. A timeout or
+// unexpected response isn't proof of absence, even if ownerAlive returns false.
+export async function clearDeadOwnerEndpoint(root, token) {
+  const address = workerEndpoint(root, 'supervisor');
+  try {
+    await requestLine(address, token, 128, 1000);
+    return false;
+  } catch (error) {
+    if (error.code === 'ENOENT') return true;
+    if (error.code !== 'ECONNREFUSED' || process.platform === 'win32') return false;
+  }
+  if (!(await lstat(address)).isSocket()) return false;
+  await rm(address);
+  return true;
 }

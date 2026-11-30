@@ -167,9 +167,14 @@ Agree on a plan in the unsupervised brainstorming session in the target Git
 checkout, then enter `/start-implementation`. Since v0.6.0, the command can start
 a dedicated supervisor space during that invocation if none is running; an
 ordinary global pause on a running supervisor resumes without another prompt.
-A retained ambiguous supervisor startup or unresolved owner lock remains held
-for inspection rather than creating a second supervisor. Released v0.5.0 still
-requires the intended global supervisor to be running before this command.
+A retained ambiguous startup or supervisor lock blocks automatic startup in
+`/start-implementation`. After a crash, open `/continuation` in an unsupervised
+Pi pane and choose **Start supervisor here**. Explicit start can replace the lock
+if the recorded process is gone and its IPC endpoint is not listening. If either
+cannot be verified (including a reused PID), the lock stays in place. This does
+not clear worker or workspace pauses, approval holds, or uncertain deliveries.
+Released v0.5.0 still requires the intended global supervisor to be running
+before `/start-implementation`.
 Since v0.4.2, the bare command asks the configured model to identify the agreed plan in recent chat text; if it cannot identify one,
 no pane is created. There is no separate skill step. You can still specify the
 scope with `/start-implementation <agreed assignment>` (required in v0.4.1).
@@ -285,7 +290,7 @@ Source tests, synthetic narrative exercises, isolated package loads and a focuse
 
 ## Recovery and archival experiment
 
-State lives in the private per-user `~/.pi-continuation` directory, not the source tree. Lost Herdr subscription pauses global continuation. Missing/older hold records and completed stops without a bounded final reply remain held. Older bindings without pinned checkpoints restart paused. Crash, `sending` intent or `accepted` receipt requires inspection; never delete observations/reset budgets to force a retry. Confirm a dead owner before manually reconciling stale owner artifacts; never remove a live lock/socket. Ownership handoff/rollback is described in [the contract](docs/contract.md#selected-worker-ownership-handoff-source-preparation).
+State lives in the private per-user `~/.pi-continuation` directory, not the source tree. Lost Herdr subscription pauses global continuation. Missing/older hold records and completed stops without a bounded final reply remain held. Older bindings without pinned checkpoints restart paused. Crash, `sending` intent or `accepted` receipt requires inspection; never delete observations/reset budgets to force a retry. Use explicit supervisor start to recover a verifiably dead owner; do not delete the lock or socket to force a restart. Ownership handoff/rollback is described in [the contract](docs/contract.md#selected-worker-ownership-handoff-source-preparation).
 
 The partial SDK/native-UI detour is preserved on [`experiment/sdk-host-native-ui-deferred`](https://github.com/fbl-vol/pi-continuation/tree/experiment/sdk-host-native-ui-deferred), explicitly **not accepted or part of ordinary package delivery**. Historical experimental source/tests remain in Git; the normal package ships neither its executable nor runtime/editor/trust resources. Their tests are historical regression evidence, not new parity requirements or a reason to expand native-UI work.
 

@@ -54,6 +54,7 @@
     "src/registration.mjs",
     "src/store.mjs",
     "src/subscription.mjs",
+    "src/supervisor-lock.mjs",
     "src/supervisor.mjs"
   ],
   "peerDependencies": {

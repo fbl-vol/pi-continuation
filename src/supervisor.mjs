@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { Type } from 'typebox';
 import { ensureRoot, defaultRoot, readJson, atomicJson, claim, release } from './store.mjs';
+import { claimSupervisor, supervisorLockPath } from './supervisor-lock.mjs';
 import { sameOccupant, snapshot, isSettled, request as herdrRequest } from './herdr.mjs';
 import { observe } from './subscription.mjs';
 import { sendAction, ownerServer } from './ipc.mjs';
@@ -26,7 +27,6 @@ import { checkpointHash, planDisposition, recordDisposition, addNotice, prepareR
   recipientFor, pauseWorker, pauseUncertainResume } from './policy.mjs';
 
 const stateFile = root => join(root, 'supervisor.json');
-const lockFile = root => join(root, 'supervisor.lock');
 const heldReport = 'Report held; requested action was not accepted. Do not retry while held or clear it yourself. ' +
   'After explicit human Clear, fresh attention may allow reassessment of the same current report and stop ID. ' +
   'Clear is not action approval, scope activation or permission to replay a delivered action.';
@@ -994,7 +994,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           'Claim one supervisor owner; all new scopes remain paused.')) return;
         await ensureRoot(root);
         const token = randomUUID();
-        await claim(lockFile(root), { token, pid: process.pid, sessionId: ctx.sessionManager.getSessionId() });
+        await claimSupervisor(root, { token, pid: process.pid, sessionId: ctx.sessionManager.getSessionId() },
+          { recover: !bootstrap });
         try {
           closeOwner = await startOwnerServer(root, token, request => request?.type === 'management-control' ?
             acceptManagement(request, ctx) : request?.type === 'launch-activate' ?
@@ -1060,7 +1061,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           const closingAnnotations = annotations?.close(); annotations = undefined;
           closeEvents?.(); closeEvents = undefined;
           await closeOwner?.(); closeOwner = undefined;
-          await release(lockFile(root), token);
+          await release(supervisorLockPath(root), token);
           await closingAnnotations;
           throw error;
         }
@@ -1413,7 +1414,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       try {
         await claim(endedSupervisorPath(root, token), { token, sessionId: state.supervisorSession });
       } catch (error) { report('record ended supervisor for reviewer recovery', error); }
-      await release(lockFile(root), token);
+      await release(supervisorLockPath(root), token);
     }
     // A failed-save handler cannot wait for its own drain. Shutdown can and must.
     await drainingOwner;

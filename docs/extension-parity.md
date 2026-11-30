@@ -143,7 +143,10 @@ state, the same explicit launch first starts one through ordinary Pi loading in
 a dedicated Herdr space, then verifies its exact native session and endpoint
 before creating an owner. A gracefully stopped supervisor can be replaced while
 retaining worker, route, notice and pause state; an unresolved lock or ambiguous
-native space/start effect remains held, never retried as another supervisor.
+native space/start effect still blocks automatic startup. After a crash, an
+explicit **Start supervisor here** can replace a lock only when both the
+recorded local process and the listening endpoint are absent. It does not
+resolve startup attempts or confer the authority of a recorded graceful end.
 A definite Herdr busy refusal before input submission is recorded without leaving
 an unresolved startup fence if the readiness window expires. Definitive refusal
 and bootstrap activation are recorded under the same per-attempt fence. A later
