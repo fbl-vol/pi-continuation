@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.15] - 2026-11-30
+
+- After a crash, `/continuation` → **Start supervisor here** can recover the stale lock if the recorded process is gone and the IPC endpoint is not listening. Uncertain ownership still blocks startup. Worker pauses, approval holds, and uncertain deliveries remain protected.
+
 ## [0.7.14] - 2026-11-29
 
 - Manually supervised workers can wait for named checkout files without pausing supervision. After unrelated work is done, supplying all requested files and naming a requested path in the same pane lets supervision reassess without Clear or Return. File checks work from checkout subdirectories, waits survive Pi retries, and explicit pauses and approvals still apply.
