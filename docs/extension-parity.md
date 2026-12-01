@@ -147,6 +147,11 @@ native space/start effect still blocks automatic startup. After a crash, an
 explicit **Start supervisor here** can replace a lock only when both the
 recorded local process and the listening endpoint are absent. It does not
 resolve startup attempts or confer the authority of a recorded graceful end.
+A still-live supervisor with a lost Herdr subscription can instead repair
+observation through **Start global supervision**. This verifies the same owner,
+a new subscription and a fresh snapshot before removing any outage-imposed
+pause. Independent pauses and unresolved effects are preserved; display-only
+errors do not trigger recovery. There is no background reconnect or send retry.
 A definite Herdr busy refusal before input submission is recorded without leaving
 an unresolved startup fence if the readiness window expires. Definitive refusal
 and bootstrap activation are recorded under the same per-attempt fence. A later

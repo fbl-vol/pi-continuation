@@ -9,33 +9,35 @@ export function observe(socketPath, onSnapshot, onDisconnect, paneIds = []) {
   socket.setEncoding('utf8');
   let buffer = '';
   let started = false;
-  let reading = false;
+  let refreshing;
   let dirty = false;
   let closed = false;
   let notified = false;
   let readyResolve, readyReject;
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   const timer = setTimeout(() => disconnect(new Error('Herdr subscription startup timed out')), 2500);
-  const disconnect = error => {
+  const disconnect = (error, phase = started ? 'connection' : 'handshake') => {
     if (closed || notified) return;
     notified = true;
     clearTimeout(timer);
-    if (!started) readyReject(error);
+    readyReject(error);
     socket.destroy();
-    onDisconnect(error);
+    onDisconnect(error, phase);
   };
-  const refresh = async () => {
+  const refresh = () => {
     dirty = true;
-    if (reading || !started) return;
-    reading = true;
-    try {
-      while (dirty && !closed && !notified) {
-        dirty = false;
-        const state = await snapshot(socketPath);
-        if (!closed && !notified) await onSnapshot(state);
-      }
-    } catch (error) { disconnect(error); }
-    finally { reading = false; }
+    if (refreshing || !started || closed || notified) return;
+    refreshing = (async () => {
+      try {
+        while (dirty && !closed && !notified) {
+          dirty = false;
+          const state = await snapshot(socketPath);
+          if (!closed && !notified) await onSnapshot(state);
+        }
+        if (!closed && !notified) readyResolve();
+      } catch (error) { disconnect(error, 'snapshot'); }
+      finally { refreshing = undefined; }
+    })();
   };
   socket.on('connect', () => socket.write(JSON.stringify({ id, method: 'events.subscribe', params: {
     subscriptions: [{ type: 'pane.updated' }, { type: 'pane.agent_detected' },
@@ -56,7 +58,6 @@ export function observe(socketPath, onSnapshot, onDisconnect, paneIds = []) {
             throw new Error('Unexpected Herdr subscription start');
           started = true;
           clearTimeout(timer);
-          readyResolve();
         }
         void refresh();
       } catch (error) { disconnect(error); return; }
@@ -68,9 +69,10 @@ export function observe(socketPath, onSnapshot, onDisconnect, paneIds = []) {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
-    if (!started) readyReject(new Error('Herdr subscription closed before start'));
+    readyReject(new Error('Herdr subscription closed before first snapshot'));
     socket.destroy();
   };
   close.ready = ready;
+  close.settled = () => refreshing ?? ready;
   return close;
 }

@@ -42,6 +42,8 @@ If the supervisor ended gracefully and its replacement is running, open `/contin
 
 Manual supervision of an existing session remains a distinct advanced path: use `/continuation` → **Start supervisor here** in the intended supervisor, then `/continuation` → **Join this session to supervision** in each selected worker. Each action retains its native confirmation. Manual setup is not a prerequisite to `/start-implementation`. Neither installation nor opening the menu enrolls workers.
 
+If a live supervisor loses its Herdr connection, use `/continuation` → **Start global supervision** in that same supervisor to reconnect. This removes only the pause imposed by the observation outage; manual pauses and uncertain deliveries remain. If the menu still reports a connection, handshake, or snapshot failure, restore Herdr access first. Older builds need `/reload` followed by **Start supervisor here**. An ownership or persistence error requires inspection, not reconnect.
+
 **Pinned-checkpoint registration:** Choose **Register with an existing checkpoint**
 under `/continuation` for paused registration rather than joining active supervision.
 Supply an existing file, not a directory. Choose **Observe only** or explicitly

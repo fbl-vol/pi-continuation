@@ -8,7 +8,7 @@ import { ensureRoot, defaultRoot, readJson, atomicJson, claim, release } from '.
 import { claimSupervisor, supervisorLockPath } from './supervisor-lock.mjs';
 import { sameOccupant, snapshot, isSettled, request as herdrRequest } from './herdr.mjs';
 import { observe } from './subscription.mjs';
-import { sendAction, ownerServer } from './ipc.mjs';
+import { sendAction, ownerAlive, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
   ownerRolloverBlocker, selectedReviewFinding, validReviewFindings, validTaskQuestion, matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
@@ -30,6 +30,15 @@ const stateFile = root => join(root, 'supervisor.json');
 const heldReport = 'Report held; requested action was not accepted. Do not retry while held or clear it yourself. ' +
   'After explicit human Clear, fresh attention may allow reassessment of the same current report and stop ID. ' +
   'Clear is not action approval, scope activation or permission to replay a delivered action.';
+const observationPause = 'Herdr observation lost';
+const observationOperations = {
+  connection: 'observe Herdr', handshake: 'subscribe to Herdr', snapshot: 'read Herdr snapshot',
+};
+const observationCauses = {
+  connection: 'Herdr connection lost', handshake: 'Herdr subscription handshake failed',
+  snapshot: 'Herdr snapshot unavailable',
+};
+
 export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.env.HERDR_SOCKET_PATH,
   paneId = process.env.HERDR_PANE_ID, allowExperimentalActivation = process.env.PI_CONTINUATION_EXPERIMENTAL_ACTIVATION === '1',
   startOwnerServer = ownerServer, retainedSend = sendAction, sendWorkerAction = sendAction,
@@ -48,6 +57,9 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   let queuedAttention = [];
   let attentionTurn = [];
   let subscriptionLive = false;
+  let observationIssue, observationFailure;
+  let recoveringObservation = false;
+  let observationEpoch = 0;
   let promptActive = false;
   let inputVersion = 0;
   let serial = Promise.resolve();
@@ -340,6 +352,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     }
   };
   const wake = async ctx => {
+    if (!subscriptionLive) return;
     await isolateUnavailable();
     await parkTaskQuestions();
     await deliverQueuedDecisions(ctx);
@@ -381,34 +394,124 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       content: attentionContent(evidence) },
     { triggerTurn: true });
   };
-  const subscribe = async ctx => {
-    // Discovery read filters stale pane IDs; the authoritative read follows the
-    // subscription acknowledgement so snapshot/event overlap remains safe.
-    const discovery = await snapshot(socketPath);
+  const observationLost = (ctx, error, phase) => {
+    subscriptionLive = false;
+    lastSnapshot = undefined;
+    observationIssue = phase;
+    report(observationOperations[phase], error, ctx);
+    if (!state.paused) {
+      state.paused = true;
+      if (!state.reason && !state.failure) state.reason = observationPause;
+    }
+    if (!state.failure || state.failure === observationFailure)
+      state.failure = observationFailure = report.last;
+    void annotations?.refresh();
+  };
+  const subscribe = async (ctx, { verifyOwner, verifySnapshot } = {}) => {
+    // Discovery filters stale pane IDs. Acknowledgement and a fresh snapshot
+    // are both required before the new stream may schedule any work.
+    const discovery = await snapshot(socketPath).catch(error => {
+      throw Object.assign(error, { observationPhase: 'snapshot' });
+    });
     const candidates = [...Object.values(state.workers).filter(w => !w.stopped).map(w => w.paneId),
       ...Object.values(state.routes).map(r => r.coordinator?.paneId).filter(Boolean),
       ...Object.values(state.workers).map(w => w.recipient?.paneId).filter(Boolean)];
     const paneIds = candidates.filter(id => discovery.agents.some(a => a.pane_id === id));
+    const replacing = subscriptionLive;
     closeEvents?.();
     subscriptionLive = false;
-    closeEvents = observe(socketPath, value => {
+    let failed, latest;
+    const events = closeEvents = observe(socketPath, value => {
+      if (closeEvents !== events) return;
+      if (!subscriptionLive) { latest = value; return; }
       lastSnapshot = value;
       void queue(() => wake(ctx));
       void annotations?.refresh();
-    }, error => {
-      report('observe Herdr', error, ctx);
-      state.failure = report.last;
-      subscriptionLive = false;
-      lastSnapshot = undefined;
-      state.paused = true;
+    }, (error, cause) => {
+      if (closeEvents !== events) return;
+      failed = Object.assign(error, { observationPhase: cause });
+      if (!subscriptionLive) return;
+      observationLost(ctx, error, cause);
       void queue(() => commit());
     }, paneIds);
-    await closeEvents.ready;
-    subscriptionLive = true;
-    lastSnapshot = await snapshot(socketPath);
+    try {
+      await events.ready;
+      if (verifyOwner) await verifyOwner();
+      // An event may invalidate the first snapshot during the ownership check.
+      await events.settled();
+      if (failed || closeEvents !== events) throw failed ?? new Error('Herdr observation changed');
+      verifySnapshot?.(latest);
+      lastSnapshot = latest;
+      subscriptionLive = true;
+    } catch (error) {
+      events();
+      if (closeEvents === events) closeEvents = undefined;
+      const failure = failed ?? error;
+      if (replacing && failure.observationPhase && active()) {
+        observationLost(ctx, failure, failure.observationPhase);
+        await commit();
+        throw report.lastError;
+      }
+      throw failure;
+    }
+  };
+  const reconnectObservation = async ctx => {
+    if (recoveringObservation) return;
+    recoveringObservation = true;
+    const epoch = observationEpoch;
+    try {
+      if (!await ctx.ui.confirm('Reconnect supervisor to Herdr?',
+        'Repair observation in this supervisor and resume only an automatic observation pause. Other pauses and unresolved deliveries stay in place.')) return;
+      await queue(async () => {
+        if (epoch !== observationEpoch || subscriptionLive || !observationIssue || !active() || persistenceFailed) return;
+        const { ownerToken, supervisorSession } = state;
+        const file = ctx.sessionManager.getSessionFile();
+        const version = inputVersion;
+        const verifyOwner = async () => {
+          const lock = await readJson(supervisorLockPath(root));
+          const saved = await readSupervisor(root);
+          if (lock.token !== ownerToken || lock.pid !== process.pid || lock.sessionId !== supervisorSession ||
+              saved.ownerToken !== ownerToken || saved.supervisorSession !== supervisorSession ||
+              !await ownerAlive(root, ownerToken) || !active() || persistenceFailed || epoch !== observationEpoch ||
+              ctx.sessionManager.getSessionId() !== supervisorSession || ctx.sessionManager.getSessionFile() !== file ||
+              version !== inputVersion) throw new Error('Supervisor ownership or session changed');
+        };
+        const verifySnapshot = live => {
+          const agent = live.agents.find(a => a.pane_id === paneId);
+          if (!file || !sameOccupant(agent, { paneId, terminalId: agent?.terminal_id,
+            workspaceId: agent?.workspace_id, tabId: agent?.tab_id, cwd: ctx.cwd,
+            sessionKind: 'path', sessionValue: file })) throw new Error('Supervisor pane could not be verified');
+        };
+        try {
+          await verifyOwner();
+          await subscribe(ctx, { verifyOwner, verifySnapshot });
+        } catch (error) {
+          if (error.observationPhase) {
+            observationLost(ctx, error, error.observationPhase);
+            await commit();
+            notify(ctx, `${observationCauses[observationIssue]}. Restore Herdr access, then use Start global supervision again.`, 'warning');
+          } else {
+            notify(ctx, 'Supervisor ownership or state could not be verified; inspect before restarting.', 'warning');
+          }
+          return;
+        }
+        if (!subscriptionLive) return;
+        if (observationFailure && state.failure === observationFailure) {
+          delete state.failure;
+          if (state.reason === observationPause) {
+            delete state.reason;
+            state.paused = false;
+          }
+        }
+        observationFailure = undefined;
+        await commit();
+        notify(ctx, state.paused ? 'Herdr observation restored; global pause preserved.' : 'Herdr observation restored.');
+        await wake(ctx);
+      });
+    } finally { recoveringObservation = false; }
   };
   const reconcile = ctx => queue(async () => {
-    if (!active()) return;
+    if (!active() || !subscriptionLive) return;
     try { lastSnapshot = await snapshot(socketPath); await wake(ctx); }
     catch (error) {
       lastSnapshot = undefined;
@@ -969,6 +1072,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       const [verb, kind, id] = args.trim().split(/\s+/);
       if (verb === 'init' || verb === 'start') {
         if (active()) {
+          if (verb === 'start' && !subscriptionLive && observationIssue && allowExperimentalActivation)
+            return reconnectObservation(ctx);
           if (verb === 'init' || (state.acceptStarts && !state.paused)) {
             notify(ctx, 'Supervisor already running; existing scope pauses preserved'); return;
           }
@@ -1052,8 +1157,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
             if (filename && /^(observation|spawn)-[a-f0-9-]{36}\.json$/.test(filename.toString()))
               void queue(() => wake(ctx));
           });
-          if (Object.keys(state.assignmentOutcomes).length || Object.values(state.ownerWaits).some(wait => wait.queuedDecision))
-            void queue(() => wake(ctx));
+          void queue(() => wake(ctx));
           notify(ctx, verb === 'start' ?
             'Supervisor started; use Join this session to supervision in /continuation in each selected worker' :
             'Supervisor claimed; global pause remains ' + state.paused);
@@ -1163,7 +1267,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         const enabled = verb === 'activate';
         if (enabled && !allowExperimentalActivation)
           throw new Error('Activation disabled: Pi prompt-hold timing is not proven safe for real workers');
-        if (enabled && !subscriptionLive) throw new Error('Herdr subscription lost; restart owner and inspect before activation');
+        if (enabled && !subscriptionLive) throw new Error('Herdr observation unavailable; use Start global supervision before activation');
         if (enabled && ((kind === 'worker' && state.inflight[id]) ||
             (kind === 'route' && Object.values(state.notices).some(n => n.route === id && n.status === 'uncertain'))))
           throw new Error('Uncertain delivery requires explicit inspection and resolution');
@@ -1179,6 +1283,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
             if (!sameOccupant(agent, target))
               throw new Error('Worker identity unavailable; inspect before activation');
           }
+          if (!enabled && kind === 'global' && state.reason === observationPause)
+            state.reason = 'Explicit global pause';
           setScopePaused(state, kind, id, !enabled);
           await commit();
         };
@@ -1405,7 +1511,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   });
   pi.on('session_shutdown', async () => {
     const closingAnnotations = annotations?.close(); annotations = undefined;
-    watcher?.close(); closeEvents?.(); subscriptionLive = false;
+    observationEpoch++;
+    watcher?.close(); closeEvents?.(); closeEvents = undefined; subscriptionLive = false;
     await serial; // Finish any queued receipt/notice before releasing the owner and state root.
     await writes; // Human command snapshots share this tail, not the model queue.
     if (closeOwner) {
@@ -1420,5 +1527,15 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     await drainingOwner;
     await closingAnnotations;
   });
-  return { get active() { return active(); }, command };
+  return {
+    get active() { return active(); },
+    get observationStatus() {
+      if (!observationIssue) return;
+      const cause = observationCauses[observationIssue];
+      return subscriptionLive ? `Herdr connected · last incident: ${cause}` :
+        `${cause} · use Start global supervision to reconnect`;
+    },
+    get observationUnavailable() { return !!observationIssue && !subscriptionLive; },
+    command,
+  };
 }
