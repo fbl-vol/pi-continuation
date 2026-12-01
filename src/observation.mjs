@@ -62,6 +62,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   let worker;
   let preparing;
   let starting = false;
+  let pendingStart;
+  let startEpoch = 0;
   let initialPending;
   const report = diagnostics('worker');
   let hold = false;
@@ -94,6 +96,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   pi.on('input', (event, ctx) => {
     inputForPrerequisites = event.source === 'interactive' ? { text: event.text, binding: worker } : undefined;
     if (event.source !== 'interactive' && event.source !== 'rpc') return;
+    invalidatePendingStart('a new user turn was submitted');
     stopVersion++;
     if (preparing) preparing.interrupted = true;
     if (!worker) return;
@@ -213,6 +216,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       // Native dialog keys reach this hook too. Our own confirmation must not
       // fence itself; Escape and concurrent external UI still interrupt it.
       if (prompts?.confirming && (!isInterrupt(data) || (taskPicker && isInterrupt(data)))) return;
+      if (isInterrupt(data)) invalidatePendingStart('Pi was interrupted');
       if (!worker || (worker.role === 'owner' && questionShortcut && !prompts?.blocked && isQuestionShortcut(data))) return;
       const submittingMenu = data === '\r' && ctx.ui.getEditorText?.().trim() === '/continuation';
       if (hold && (!worker.managedInput || !isInterrupt(data))) {
@@ -240,6 +244,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     });
   };
   const externalPrompt = ctx => {
+    invalidatePendingStart('a separate Pi prompt opened');
     if (preparing) { preparing.interrupted = true; stopVersion++; return; }
     if (!worker) return;
     hold = true;
@@ -264,7 +269,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     if (prompts) prompts.start();
     else externalPrompt(ctx);
   });
-  pi.on('ui_prompt_end', () => prompts?.end());
+  pi.on('ui_prompt_end', () => {
+    prompts?.end();
+    wakePendingStart();
+  });
   pi.on('tool_execution_end', event => {
     // Setup remains provisional. During a normal run, Pi may recover a failed
     // tool; only the settled outcome and existing prompt/input guards latch holds.
@@ -272,6 +280,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   });
 
   pi.on('session_start', async (_event, ctx) => {
+    startEpoch++;
+    clearPendingStart();
     const restoringFromShutdown = shutdownVersion === stopVersion;
     shutdownVersion = undefined;
     if (preparing) preparing.interrupted = true;
@@ -343,11 +353,47 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     }
   });
 
-  const requestStart = async ctx => {
-    if (starting) { ctx.ui.notify('Worker start is already in progress', 'info'); return; }
+  const clearPendingStart = () => {
+    if (!pendingStart) return;
+    const { ctx } = pendingStart;
+    pendingStart = undefined;
+    ctx.ui.setStatus?.('continuation-start', undefined);
+  };
+  const invalidatePendingStart = reason => {
+    startEpoch++;
+    if (!pendingStart) return;
+    const { ctx } = pendingStart;
+    clearPendingStart();
+    ctx.ui.notify(`Pending Start/Return cancelled: ${reason}`, 'warning');
+  };
+  const wakePendingStart = () => {
+    const request = pendingStart;
+    if (!request) return;
+    // Native prompt-end can fire before the UI promise's finalizers release
+    // the guard. Recheck on the next event-loop turn, not on a timer loop.
+    setImmediate(() => {
+      if (pendingStart !== request || starting) return;
+      void requestStart(request.ctx, request).catch(error => report('continue worker start', error, request.ctx));
+    });
+  };
+  const requestStart = async (ctx, request) => {
+    if (starting || (pendingStart && !request)) {
+      ctx.ui.notify('Worker start is already in progress', 'info'); return;
+    }
+    if (request) {
+      try {
+        if (!ctx.isIdle() || promptsFor(ctx).blocked) return;
+      } catch (error) { clearPendingStart(); throw error; }
+    }
     starting = true;
-    try { return await startWorker(ctx); }
-    finally { starting = false; }
+    try { return await startWorker(ctx, { request }); }
+    catch (error) {
+      if (request && pendingStart === request) clearPendingStart();
+      throw error;
+    } finally {
+      starting = false;
+      if (!request) wakePendingStart();
+    }
   };
   if (legacyWorkerCommand) pi.registerCommand('continuation-worker', {
     description: 'Start or return to supervision (default): [start] | advanced registration: <checkpoint> or --start {"checkpoint":"/path","message":"task"}',
@@ -357,8 +403,17 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     },
   });
 
+  const confirmWorkerStart = (guard, existing, stopped, wait = false) => {
+    const title = existing ? (stopped ? 'Return stopped worker to supervision?' : 'Return worker to supervision?') :
+      'Start worker supervision?';
+    const detail = !existing ? 'Join the running supervisor and enable this exact session. Ordinary task messages remain supervised; Escape, prompts and errors stop it. Confirm no other continuation owner supervises this worker.' :
+      stopped ? 'Rejoin this exact worker after resolving its hold. Pre-existing worker, global and workspace pauses, budgets and delivery history remain unchanged. No unanswered decision is approved.' :
+        'Clear the resolved hold and enable this exact worker. Unanswered decisions are not approved; other scope pauses and delivery history remain unchanged.';
+    return guard.confirm(title, detail + (wait ? '\nAfter confirmation, this request waits for Pi to settle.' : ''));
+  };
+
   const registerWorker = async (argument, ctx, managed = false, delegated, stillEligible = () => true,
-    ownerEntry) => {
+    { ownerEntry, confirmed = false } = {}) => {
       if (ctx.mode !== 'tui' || !socketPath || !paneId || process.env.HERDR_ENV !== '1') {
         ctx.ui.notify('Requires a Herdr-managed Pi TUI with its integration', 'error'); return;
       }
@@ -410,10 +465,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       if (!stillEligible() || guard.blocked || guard.revision !== registrationRevision || stopVersion !== registrationVersion) {
         ctx.ui.notify('Registration interrupted by another interaction; inspect before retrying.', 'warning'); return;
       }
-      if (!delegated && !await guard.confirm(managed ? 'Start worker supervision?' : 'Register continuation worker?', managed ?
-        'Join the running supervisor and enable this exact session. Ordinary task messages remain supervised; Escape, prompts and errors stop it. Confirm no other continuation owner supervises this worker.' :
-        `Bind this session and checkpoint for observation?\n${checkpoint}${initialMessage ?
-          '\nStart the explicitly supplied initial user message after registration?' : ''}`)) return;
+      if (!delegated && !confirmed && !await (managed ? confirmWorkerStart(guard, false) :
+        guard.confirm('Register continuation worker?', `Bind this session and checkpoint for observation?\n${checkpoint}${initialMessage ?
+          '\nStart the explicitly supplied initial user message after registration?' : ''}`))) return;
       if (stopVersion !== registrationVersion || guard.revision !== registrationRevision) {
         ctx.ui.notify('Registration interrupted during confirmation; no message sent.', 'warning'); return;
       }
@@ -532,23 +586,48 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       }
   };
 
-  const startWorker = async (ctx, delegated, stillEligible) => {
+  const startWorker = async (ctx, { delegated, stillEligible, request }) => {
     if (ctx.mode !== 'tui' || !socketPath || !paneId || process.env.HERDR_ENV !== '1') {
       ctx.ui.notify('Requires a Herdr-managed Pi TUI with its integration', 'error'); return;
     }
-    if (preparing) { ctx.ui.notify('Worker registration is still in progress', 'warning'); return; }
+    if (preparing) {
+      if (request && pendingStart === request) clearPendingStart();
+      ctx.ui.notify('Worker registration is still in progress', 'warning'); return;
+    }
+    const initialSession = currentSession(ctx);
+    const recordAtStart = worker;
+    const epoch = startEpoch;
     let supervisor;
     try {
       supervisor = await readSupervisor(root);
       if (!supervisor.acceptStarts || !await ownerAlive(root, supervisor.ownerToken)) {
+        if (request && pendingStart === request) clearPendingStart();
         ctx.ui.notify('Start supervision from /continuation in the intended supervisor first', 'warning'); return;
       }
     } catch (error) {
+      if (request && pendingStart === request) clearPendingStart();
       if (error.code === 'ENOENT') ctx.ui.notify('Start supervision from /continuation in the intended supervisor first', 'warning');
       else report('find supervisor', error, ctx);
       return;
     }
+    if (epoch !== startEpoch || (request && pendingStart !== request)) return;
     const session = currentSession(ctx);
+    const guard = promptsFor(ctx);
+    if (!delegated) {
+      const binding = recordAtStart && supervisor.workers[recordAtStart.workerId];
+      if (session.id !== initialSession.id || session.file !== initialSession.file || worker !== recordAtStart ||
+          (request && (request.session.id !== session.id || request.session.file !== session.file ||
+            recordAtStart !== request.worker || supervisor.ownerToken !== request.ownerToken ||
+            !isDeepStrictEqual(binding, request.binding)))) {
+        if (request) clearPendingStart();
+        ctx.ui.notify('Worker or supervisor changed; Start/Return cancelled', 'warning'); return;
+      }
+      if (request && (guard.blocked || !ctx.isIdle())) return;
+      if (!request && guard.blocked) {
+        ctx.ui.notify('Resolve the open Pi prompt before confirming Start/Return', 'warning'); return;
+      }
+      if (request) clearPendingStart();
+    }
     const entries = ctx.sessionManager.getBranch();
     if (Object.values(supervisor.retiredWorkers).some(old => old.sessionId === session.id || old.sessionFile === session.file)) {
       ctx.ui.notify(workerStartRefusal('WORKER_RETIRED'), 'warning'); return;
@@ -557,6 +636,19 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       entry.customType === 'pi-continuation-coordinator' && entry.data?.sessionId === session.id).at(-1)?.data;
     if (session.id === supervisor.supervisorSession || (coordinatorEntry && coordinatorEntry.role !== 'owner')) {
       ctx.ui.notify('A supervisor or ordinary coordinator cannot become a worker', 'error'); return;
+    }
+    if (!delegated && !request && !ctx.isIdle()) {
+      const intent = { ctx, session, worker, binding: worker && supervisor.workers[worker.workerId],
+        ownerToken: supervisor.ownerToken };
+      if (!await confirmWorkerStart(guard, !!worker, intent.binding?.stopped, true)) return;
+      const now = currentSession(ctx);
+      if (epoch !== startEpoch || worker !== intent.worker || now.id !== session.id || now.file !== session.file) {
+        ctx.ui.notify('Worker or its hold changed during confirmation; Start/Return cancelled', 'warning'); return;
+      }
+      pendingStart = intent;
+      ctx.ui.setStatus?.('continuation-start', 'Start/Return waiting · /continuation to cancel');
+      ctx.ui.notify('Start/Return confirmed; waiting for Pi to settle', 'info');
+      return;
     }
     if (!worker) {
       // Do not create a new registration to escape a disabled committed binding.
@@ -570,18 +662,13 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           ctx.ui.notify('This session has an inactive registration; inspect and reload before start', 'warning'); return;
         } catch (error) { if (error.code !== 'ENOENT') { report('inspect registration', error, ctx); return; } }
       }
-      await registerWorker('', ctx, true, delegated, stillEligible, coordinatorEntry);
+      await registerWorker('', ctx, true, delegated, request ?
+        () => epoch === startEpoch && ctx.isIdle() : stillEligible, { ownerEntry: coordinatorEntry, confirmed: !!request });
       if (!worker) return;
     } else {
-      const guard = promptsFor(ctx);
       const version = stopVersion;
-      if (guard.blocked || (!ctx.isIdle() && hold && holdReason !== 'typing')) {
-        ctx.ui.notify('Resolve the current interruption or prompt and wait until idle before start', 'warning'); return;
-      }
       const stopped = supervisor.workers[worker.workerId]?.stopped;
-      if (!await guard.confirm(stopped ? 'Return stopped worker to supervision?' : 'Return worker to supervision?',
-        stopped ? 'Rejoin this exact worker after resolving its hold. Pre-existing worker, global and workspace pauses, budgets and delivery history remain unchanged. No unanswered decision is approved.' :
-          'Clear the resolved hold and enable this exact worker. Unanswered decisions are not approved; other scope pauses and delivery history remain unchanged.')) return;
+      if (!request && !await confirmWorkerStart(guard, true, stopped)) return;
       const now = currentSession(ctx);
       if (version !== stopVersion || now.id !== session.id || now.file !== session.file ||
           now.leaf !== session.leaf || guard.blocked) {
@@ -591,7 +678,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       const prior = await readObservation(root, worker.workerId);
       const fresh = currentSession(ctx);
       if (worker?.sessionId !== session.id || version !== stopVersion ||
-          fresh.id !== now.id || fresh.file !== now.file || fresh.leaf !== now.leaf || guard.blocked) {
+          fresh.id !== now.id || fresh.file !== now.file || fresh.leaf !== now.leaf || guard.blocked ||
+          (request && (!ctx.isIdle() || epoch !== startEpoch))) {
         ctx.ui.notify('Worker changed while inspecting the held report; start not accepted', 'warning'); return;
       }
       const currentReport = ctx.isIdle() ? currentHeldReport(prior, ctx, version, now) ??
@@ -737,15 +825,18 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     const staged = stagedPrerequisites;
     const userInput = prerequisiteTurn;
     taskQuestion = stagedPrerequisites = prerequisiteTurn = inputForPrerequisites = undefined;
-    if (!worker || ctx.mode !== 'tui') return;
+    if (ctx.mode !== 'tui' || (!worker && !starting && !pendingStart)) return;
+    const failed = event.aborted || [...ctx.sessionManager.getBranch()].reverse().find(e =>
+      e.type === 'message' && e.message?.role === 'assistant')?.message?.stopReason === 'error';
+    if (failed) invalidatePendingStart(event.aborted ? 'the turn was interrupted' : 'the turn ended in error');
+    if (!worker) return;
     if (initialPending) {
       clearTimeout(initialPending.timer);
       initialPending = undefined;
       hold = true; // A different turn must not substitute for the requested first turn.
     }
     stopVersion++;
-    if (event.aborted || [...ctx.sessionManager.getBranch()].reverse().find(e =>
-      e.type === 'message' && e.message?.role === 'assistant')?.message?.stopReason === 'error') {
+    if (failed) {
       // The latest failed outcome is separate from the origin of an unresolved
       // hold. Do not relabel an approval or replace its recorded failure time.
       if (!hold) {
@@ -780,6 +871,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       if (stopped.version === stopVersion) await observe(stopped, ctx);
     } catch (error) { worker = undefined; report('observe settled turn', error, ctx); }
   });
+  pi.on('agent_settled', wakePendingStart);
   const clearHold = async ctx => {
     if (!worker || !hold || ctx.mode !== 'tui') return;
     const guard = promptsFor(ctx);
@@ -813,6 +905,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     await observe(currentReport ?? { session: now, outcome: 'unknown', stop: null }, ctx);
   };
   pi.on('session_shutdown', async () => {
+    startEpoch++;
+    clearPendingStart();
     if (preparing) preparing.interrupted = true;
     if (initialPending) { clearTimeout(initialPending.timer); initialPending = undefined; }
     stopVersion++;
@@ -884,6 +978,15 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       await observe(report, ctx);
     },
     start: requestStart, clearHold,
+    captureStartCancellation(ctx) {
+      const request = pendingStart;
+      if (!request) return;
+      return () => {
+        if (pendingStart !== request) return;
+        clearPendingStart();
+        ctx.ui.notify('Pending Start/Return cancelled', 'info');
+      };
+    },
     registerPinned: (ctx, checkpoint, message) => registerWorker({ checkpoint, message }, ctx),
     onRetainedAssignment(handler) { retainedAssignment = handler; },
     async adoptRetained(ctx, prior, next, stillCurrent) {
@@ -934,7 +1037,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         ...(owner ? { role: 'owner', coordinatorId: owner.data.id } : {}) };
       await delegatedStart(root, saved.id, record, await readSupervisor(root), await snapshot(socketPath));
       starting = true;
-      try { await startWorker(ctx, saved, stillEligible); }
+      try { await startWorker(ctx, { delegated: saved, stillEligible }); }
       finally { starting = false; }
     },
     async dispatchDelegated(ctx, ticket, message) {

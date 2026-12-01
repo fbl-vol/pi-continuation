@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { access, readFile, readdir, rm, mkdir } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { startFixture } from './fixtures/start-flow.mjs';
 import { atomicJson, readJson } from '../src/store.mjs';
 import { sendAction } from '../src/ipc.mjs';
@@ -32,6 +33,155 @@ const disposition = async (f, action, evidence) => {
   return f.supervisor.dispose({ workerId: f.workerId(), stop: observation.stop, action,
     evidence, reportHash: checkpointHash(checkpoint) });
 };
+
+async function waitForReturn(f) {
+  await f.worker.emit('agent_settled', { aborted: true });
+  f.worker.ctx.isIdle = () => false;
+  await f.worker.emit('agent_start');
+  await f.workerStart();
+  assert.ok(f.worker.continuation.captureStartCancellation(f.worker.ctx));
+}
+
+test('P3 a busy Return confirms up front and waits for settlement without confirming again', { timeout: 5000 }, async t => {
+  const f = await startFixture(t);
+  await start(f);
+  const before = (await f.state()).workers[f.workerId()].lastStartNonce;
+  await waitForReturn(f);
+  await f.workerStart(); // Repeated selection must not enqueue a second Return.
+  assert.equal(f.worker.confirmations.filter(([title]) => title === 'Return worker to supervision?').length, 1);
+  assert.equal((await f.state()).workers[f.workerId()].lastStartNonce, before);
+  assert.equal((await f.observation()).hold, true);
+
+  const joined = Promise.withResolvers();
+  const notify = f.worker.ctx.ui.notify;
+  f.worker.ctx.ui.notify = (message, level) => {
+    notify(message, level);
+    if (message.startsWith('Worker supervision started;')) joined.resolve();
+  };
+  f.worker.confirm(() => assert.fail('Return was already confirmed'));
+  f.worker.assistant('A settled fixture turn.');
+  f.worker.ctx.isIdle = () => true;
+  await f.worker.emit('agent_settled', { aborted: false });
+  await joined.promise;
+  await f.worker.emit('ui_prompt_end');
+  await setImmediate();
+  assert.equal(f.worker.continuation.captureStartCancellation(f.worker.ctx), undefined);
+  assert.equal(f.worker.confirmations.filter(([title]) => title === 'Return worker to supervision?').length, 1);
+  const state = await f.state();
+  assert.deepEqual(Object.keys(state.workers), [f.workerId()]);
+  assert.notEqual(state.workers[f.workerId()].lastStartNonce, before);
+  assert.equal((await f.observation()).hold, false);
+  assert.deepEqual(f.worker.messages, []);
+});
+
+test('P3 a busy first Join confirms up front but does not enroll until settlement', { timeout: 5000 }, async t => {
+  const f = await startFixture(t);
+  await f.supervisorCommand('start');
+  f.worker.ctx.isIdle = () => false;
+  await f.workerStart();
+  assert.deepEqual(f.worker.confirmations.map(([title]) => title), ['Start worker supervision?']);
+  assert.deepEqual((await f.state()).workers, {});
+
+  const joined = Promise.withResolvers();
+  f.worker.ctx.ui.notify = message => {
+    if (message.startsWith('Worker supervision started;')) joined.resolve();
+  };
+  f.worker.confirm(() => assert.fail('Join was already confirmed'));
+  f.worker.ctx.isIdle = () => true;
+  await f.worker.emit('agent_settled');
+  await joined.promise;
+  assert.deepEqual(Object.keys((await f.state()).workers), [f.workerId()]);
+  assert.deepEqual(f.worker.messages, []);
+});
+
+for (const action of ['Join', 'Return']) {
+  test(`P3 ${action} still proceeds when Pi settles before the user confirms`, { timeout: 5000 }, async t => {
+    const f = await startFixture(t);
+    if (action === 'Return') {
+      await start(f);
+      await f.worker.emit('agent_settled', { aborted: true });
+    } else await f.supervisorCommand('start');
+    const before = (await f.state()).workers[f.workerId()]?.lastStartNonce;
+    const opened = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const joined = Promise.withResolvers();
+    f.worker.ctx.ui.notify = message => {
+      if (message.startsWith('Worker supervision started;')) joined.resolve();
+    };
+    f.worker.confirm(() => { opened.resolve(); return answer.promise; });
+    f.worker.ctx.isIdle = () => false;
+    await f.worker.emit('agent_start');
+    const request = f.workerStart();
+    await opened.promise;
+    f.worker.assistant('A settled fixture turn.');
+    f.worker.ctx.isIdle = () => true;
+    await f.worker.emit('agent_settled');
+    assert.equal((await f.state()).workers[f.workerId()]?.lastStartNonce, before);
+
+    answer.resolve(true);
+    await request;
+    await joined.promise; // No more readiness events or user input.
+    const { workers } = await f.state();
+    assert.deepEqual(Object.keys(workers), [f.workerId()]);
+    assert.notEqual(workers[f.workerId()].lastStartNonce, before);
+    assert.equal(f.worker.confirmations.length, action === 'Return' ? 2 : 1);
+  });
+}
+
+test('P3 a separate prompt after upfront Return confirmation cannot be cleared when the turn settles', async t => {
+  const f = await startFixture(t);
+  await start(f);
+  const id = f.workerId();
+  const binding = (await f.state()).workers[id];
+  await waitForReturn(f);
+  f.worker.confirm(false);
+  assert.equal(await f.worker.ctx.ui.confirm('Unrelated fixture permission?', 'The human declined.'), false);
+  await f.worker.emit('ui_prompt_end');
+  f.worker.assistant('A settled fixture turn.');
+  f.worker.ctx.isIdle = () => true;
+  await f.worker.emit('agent_settled');
+  await setImmediate();
+  assert.equal(f.worker.continuation.captureStartCancellation(f.worker.ctx), undefined);
+  assert.deepEqual((await f.state()).workers[id], binding);
+  assert.equal((await f.observation()).holdReason, 'prompt');
+  assert.deepEqual(f.worker.messages, []);
+});
+
+for (const end of ['cancel', 'replace', 'interrupt']) {
+  test(`P3/P7 ${end} discards a confirmed pending Return without a new start`, async t => {
+    const f = await startFixture(t);
+    await start(f);
+    const id = f.workerId();
+    const before = (await f.state()).workers[id];
+    await waitForReturn(f);
+    const original = f.worker;
+    const settle = async () => {
+      original.ctx.isIdle = () => true;
+      await original.emit('agent_settled', { aborted: false });
+    };
+    if (end === 'cancel') {
+      original.select(async (_title, choices) => {
+        assert.ok(choices.includes('Cancel pending Start/Return'));
+        await settle(); // Pi becomes idle while the cancellation menu is open.
+        await setImmediate();
+        return 'Cancel pending Start/Return';
+      });
+      await original.command('continuation', '');
+    } else if (end === 'replace') {
+      await f.replaceWorker();
+      await settle();
+    } else {
+      original.ctx.isIdle = () => true;
+      await original.emit('agent_settled', { aborted: true });
+    }
+    await setImmediate();
+    assert.equal(original.continuation.captureStartCancellation(original.ctx), undefined);
+    assert.equal(original.confirmations.length, 2, 'initial join and upfront Return only');
+    const state = await f.state();
+    assert.deepEqual(Object.keys(state.workers), [id]);
+    assert.deepEqual(state.workers[id], before);
+  });
+}
 
 test('P7 a lost reply after a sent continuation is counted once without pausing or resending', async t => {
   let action, beforeResult, requests = 0;
@@ -108,7 +258,7 @@ for (const independentPause of [false, true]) {
 }
 
 for (const receipt of ['missing', 'accepted', 'mismatched sent']) {
-  test(`P7 ${receipt} receipt leaves the ordinary continuation held across restart`, async t => {
+  test(`P7 ${receipt} receipt leaves the ordinary continuation held across restart`, { timeout: 5000 }, async t => {
     let action, requests = 0;
     const f = await startFixture(t, {
       async sendWorkerAction(root, intent) {
@@ -131,6 +281,23 @@ for (const receipt of ['missing', 'accepted', 'mismatched sent']) {
     assert.equal(state.resumed[id], undefined);
     assert.equal(state.budgets[id], undefined);
     await disposition(f, 'resume', evidence);
+    if (receipt === 'missing') {
+      await waitForReturn(f);
+      const refused = Promise.withResolvers();
+      const notify = f.worker.ctx.ui.notify;
+      f.worker.ctx.ui.notify = (message, level) => {
+        notify(message, level);
+        if (/delivery requires inspection/.test(message)) refused.resolve();
+      };
+      f.worker.assistant('A later settled turn does not resolve a lost receipt.');
+      f.worker.ctx.isIdle = () => true;
+      await f.worker.emit('agent_settled', { aborted: false });
+      await refused.promise;
+      const afterReturn = await f.state();
+      assert.deepEqual(afterReturn.inflight[id], state.inflight[id]);
+      assert.deepEqual(afterReturn.workers[id], state.workers[id]);
+      assert.equal((await f.observation()).hold, true);
+    }
     assert.equal(requests, 1);
     assert.deepEqual(f.worker.messages, []);
   });

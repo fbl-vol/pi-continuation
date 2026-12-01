@@ -245,8 +245,10 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
       const version = worker.interactionVersion;
       const current = () => unchanged(currentSession(ctx), session) &&
         worker.interactionVersion === version && !worker.promptBlocked;
-      const select = async (title, choices) => {
+      const select = async (title, choices, cancelStart) => {
         const value = await worker.selectManagement(ctx, title, choices);
+        // Cancelling this exact local request is safe if Pi settled while the menu was open.
+        if (value === 'Cancel pending Start/Return' && cancelStart) return value;
         if (!current()) refuse('Session or prompt changed; reopen the management menu');
         return value;
       };
@@ -297,7 +299,9 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
         });
         const manualCoordinator = coordinator.manualRegistration(ctx, view.running ? view.state : undefined);
         if (!current()) refuse('Session changed while reading supervision');
+        const cancelStart = worker.captureStartCancellation(ctx);
         const choices = ['Delivery preferences',
+          ...(cancelStart ? ['Cancel pending Start/Return'] : []),
           ...(view.own?.binding.role === 'owner' ? ['This assignment: delivery'] : []),
           ...(reviewerRecovery?.available ? ['Restore read-only reviewer delegation'] : []),
           ...(view.own ? ['This session: details'] : []),
@@ -320,8 +324,13 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
           ...(supervisor.active ? ['Manual supervisor controls'] :
             !view.running && !worker.registered ? ['Claim supervisor for manual bindings'] : []), 'Close'];
         const title = `Continuation · ${here}${view.running ? '' : ' · supervisor unavailable'}`;
-        const choice = await select(`${title}\nCurrent workers (${rows.length})`, choices);
+        const choice = await select(`${title}\nCurrent workers (${rows.length})`, choices, cancelStart);
         if (!choice || choice === 'Close') return await worker.finishReadOnlyMenu(ctx, menuEvidence);
+        if (choice === 'Cancel pending Start/Return' && cancelStart) {
+          cancelStart();
+          if (current()) await worker.finishReadOnlyMenu(ctx, menuEvidence);
+          return;
+        }
         if (choice === 'Delivery preferences')
           return editPreferences('Delivery preferences · defaults for new assignments',
             await readDeliveryPreferences(root), draft => saveDeliveryPreferences(root, draft));
