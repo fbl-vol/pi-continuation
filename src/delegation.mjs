@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, readdir, realpath, rm } from 'node:fs/promises';
+import { access, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
@@ -1788,7 +1788,26 @@ export async function withSupervisorStartupFence(root, id, operation) {
   finally { await release(path, token); }
 }
 
-async function recoverRefusedSupervisor(root, cwd, allowed, parallelChat) {
+// A pane ID can be reused. Prove the old terminal is absent everywhere in
+// Herdr and that a direct read agrees with the snapshot about its old pane.
+async function historicalStartupTerminalAbsent(socketPath, old) {
+  const live = await snapshot(socketPath);
+  if (!Array.isArray(live.panes) || [...live.panes, ...live.agents].some(p => p.terminal_id === old.terminal_id))
+    return false;
+  const rows = live.panes.filter(p => p.pane_id === old.pane_id);
+  if (rows.length > 1 || (rows.length && !rows[0].terminal_id) ||
+      live.agents.some(a => a.pane_id === old.pane_id && a.terminal_id !== rows[0]?.terminal_id)) return false;
+  try {
+    const result = await request(socketPath, 'pane.get', { pane_id: old.pane_id });
+    return result.type === 'pane_info' && result.pane?.pane_id === old.pane_id &&
+      !!rows.length && result.pane.terminal_id === rows[0].terminal_id;
+  } catch (error) {
+    if (error.code === 'pane_not_found') return !rows.length;
+    throw error;
+  }
+}
+
+async function recoverSupervisorStartup(root, cwd, socketPath, allowed, confirm, parallelChat) {
   const pendingPath = supervisorPendingPath(root);
   const pending = await optionalRecord(pendingPath);
   if (pending === undefined) return;
@@ -1797,13 +1816,52 @@ async function recoverRefusedSupervisor(root, cwd, allowed, parallelChat) {
   if (!isId(id) || !isId(pending.parent) || typeof pending.scope !== 'string' || parallelChat) blocked();
   const path = supervisorStartPath(root, id);
   const attempt = await optionalRecord(path);
-  if (attempt?.id !== id || attempt.status !== 'start-refused' || attempt.failure !== 'agent_pane_busy' ||
-      attempt.parent?.sessionId !== pending.parent || attempt.scope !== pending.scope || attempt.cwd !== cwd ||
+  if (attempt?.id !== id || attempt.parent?.sessionId !== pending.parent || attempt.scope !== pending.scope ||
       attempt.sessionId !== undefined || attempt.sessionFile !== undefined) blocked();
-  await withSupervisorStartupFence(root, id, async () => {
-    if (!isDeepStrictEqual(await optionalRecord(path), attempt) ||
-        !isDeepStrictEqual(await optionalRecord(pendingPath), pending) || !allowed()) blocked();
-    await release(pendingPath, id);
+  const unchanged = async () => isDeepStrictEqual(await optionalRecord(path), attempt) &&
+    isDeepStrictEqual(await optionalRecord(pendingPath), pending) && allowed();
+  if (attempt.status === 'start-refused' && attempt.failure === 'agent_pane_busy' && attempt.cwd === cwd) {
+    await withSupervisorStartupFence(root, id, async () => {
+      if (!await unchanged()) blocked();
+      await release(pendingPath, id);
+    });
+    return;
+  }
+  const old = attempt.pane;
+  if (attempt.status !== 'start-requested' || attempt.failure !== undefined ||
+      typeof attempt.cwd !== 'string' || !attempt.cwd ||
+      ![old?.pane_id, old?.terminal_id, old?.workspace_id, old?.tab_id].every(value => typeof value === 'string' && value)) blocked();
+
+  const healthyOwner = async expected => {
+    let state;
+    try { state = await readSupervisor(root); }
+    catch (error) { if (error.code === 'ENOENT') blocked(); throw error; }
+    const { ownerToken, supervisorSession } = state;
+    const lock = await optionalRecord(join(root, 'supervisor.lock'));
+    if (!isId(ownerToken) || !isId(supervisorSession) || !state.acceptStarts || state.paused || state.failure ||
+        lock?.token !== ownerToken || lock.sessionId !== supervisorSession || lock.pid !== state.ownerPid ||
+        (expected && (expected.ownerToken !== ownerToken || expected.supervisorSession !== supervisorSession)) ||
+        !await ownerAlive(root, ownerToken)) blocked();
+    const health = await sendAction(root, { type: 'reviewer-recovery-health', ownerToken,
+      sessionId: supervisorSession }, 'supervisor').catch(() => undefined);
+    if (health?.healthy !== true) blocked();
+    return state;
+  };
+  const owner = await healthyOwner();
+  if (!await historicalStartupTerminalAbsent(socketPath, old) || !await unchanged()) blocked();
+  if (!await confirm('Retire the historical supervisor startup?',
+    `Attempt ${id}: the original Herdr terminal is gone. Its startup outcome stays unknown; ` +
+    'this will not retry it or change the current supervisor. Continue this new assignment using the running supervisor?'))
+    return { cancelled: true };
+  return withSupervisorStartupFence(root, id, async () => {
+    if (!await historicalStartupTerminalAbsent(socketPath, old)) blocked();
+    const state = await healthyOwner(owner);
+    const retiredPath = join(root, `supervisor-start-retired-${id}.json`);
+    if (await optionalRecord(retiredPath) !== undefined || !await unchanged()) blocked();
+    // One atomic move preserves the exact pending record and revokes bootstrap
+    // authority. The original attempt is untouched: its outcome is still unknown.
+    await rename(pendingPath, retiredPath);
+    return { state };
   });
 }
 
@@ -1975,11 +2033,16 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
       (!worker.hold || (commandEvidence && isDeepStrictEqual(worker.launchEvidence(ctx), commandEvidence))) &&
       !worker.promptBlocked && currentSession(ctx).leaf === session.leaf;
     const cwd = await realpath(ctx.cwd);
-    await recoverRefusedSupervisor(root, cwd, allowed, parallelChat);
-    let state;
-    try { state = await readSupervisor(root); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; state = newSupervisor(); }
+    const recovery = await recoverSupervisorStartup(root, cwd, socketPath, allowed,
+      (title, message) => worker.confirmDelegation(ctx, title, message), parallelChat);
+    if (recovery?.cancelled) return;
+    let state = recovery?.state;
+    if (!state) {
+      try { state = await readSupervisor(root); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; state = newSupervisor(); }
+    }
     let ownerLive = !!state.ownerToken && await ownerAlive(root, state.ownerToken);
+    if (recovery?.state && !ownerLive) refuse('Running supervisor changed after retirement; no owner launched');
     if (parallelChat && ownerLive && (state.paused || !state.acceptStarts))
       refuse('The supervisor is paused. A chat request does not lift that pause.');
     if (!ownerLive) {

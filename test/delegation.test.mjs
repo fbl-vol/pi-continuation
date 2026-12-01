@@ -735,6 +735,55 @@ for (const scenario of ['legacy absent', 'activation recorded', 'proof mismatche
     assert.equal(f.worker.confirmations.length, 0);
   });
 
+for (const scenario of ['closed', 'reused', 'cancel', 'terminal returns', 'owner pauses', 'terminal still present']) {
+  test(`P1/P4 confirmed retirement of an exact old startup with a running supervisor: ${scenario}`, async t => {
+    const old = { pane_id: 'w:old', terminal_id: 'old-terminal', workspace_id: 'w', tab_id: 'w:t1' };
+    const snapshotPanes = scenario === 'reused' ? [{ ...old, terminal_id: 'replacement-terminal' }] :
+      scenario === 'terminal still present' ? [{ ...old, pane_id: 'another-pane' }] : [];
+    const closedPanes = scenario === 'reused' ? [] : [old.pane_id];
+    const f = await fixture(t, { historicalPanes: snapshotPanes, closedPanes });
+    const id = randomUUID(), parent = randomUUID();
+    const pending = { token: id, parent, scope: 'A different old assignment' };
+    const attempt = { id, parent: { sessionId: parent }, scope: pending.scope,
+      cwd: join(f.root, 'historical-checkout'), status: 'start-requested', pane: old };
+    const pendingPath = join(f.root, 'supervisor-start-pending.json');
+    const attemptPath = join(f.root, `supervisor-start-${id}.json`);
+    await atomicJson(attemptPath, attempt);
+    await atomicJson(pendingPath, pending);
+    const before = await f.state();
+    f.worker.confirm(async (title, message) => {
+      assert.equal(title, 'Retire the historical supervisor startup?');
+      assert.match(message, new RegExp(id));
+      assert.deepEqual(f.effects, []);
+      if (scenario === 'terminal returns') snapshotPanes.push(old);
+      if (scenario === 'owner pauses') await f.supervisorCommand('pause global');
+      return scenario !== 'cancel';
+    });
+
+    const launch = f.worker.command('start-implementation', 'Implement W123-D04.');
+    if (['terminal returns', 'owner pauses', 'terminal still present'].includes(scenario))
+      await assert.rejects(launch, /Supervisor startup .* is unresolved/);
+    else await launch;
+    const state = await f.state();
+    assert.equal(state.ownerToken, before.ownerToken);
+    assert.equal(state.supervisorSession, before.supervisorSession);
+    assert.equal(f.worker.confirmations.length, scenario === 'terminal still present' ? 0 : 1);
+    const retiredPath = join(f.root, `supervisor-start-retired-${id}.json`);
+    assert.deepEqual(await readJson(attemptPath), attempt, 'retirement does not reclassify the old outcome');
+    if (scenario === 'closed' || scenario === 'reused') {
+      assert.deepEqual(await readJson(retiredPath), pending);
+      await assert.rejects(readJson(pendingPath), { code: 'ENOENT' });
+      assert.deepEqual(f.effects, ['split', 'start', 'task']);
+      assert.equal(Object.keys(state.workers).length, 1);
+    } else {
+      await assert.rejects(readJson(retiredPath), { code: 'ENOENT' });
+      assert.deepEqual(await readJson(pendingPath), pending);
+      assert.deepEqual(f.effects, []);
+      assert.deepEqual(state.workers, before.workers);
+    }
+  });
+}
+
 test('P1/P4 definitive busy expiry records the rejection without leaving a pending startup', async t => {
   const now = performance.now.bind(performance);
   let attemptId;
