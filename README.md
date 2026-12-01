@@ -91,6 +91,13 @@ v0.3.0 uses the earlier flat list.
   as do independent global/workspace pauses. Normal explicit worker activation
   remains a separate action when such a pause needs lifting.
 
+Confirm Start/Return once. If Pi is still working, the extension waits for the
+session to settle and then checks that the confirmed request is still valid. No
+second confirmation is needed. To discard it while waiting, choose **Cancel
+pending Start/Return** in `/continuation`. Replacing or closing the session, a new
+interruption, or a separate prompt invalidates the waiting request so it cannot
+clear a new hold. Resolve any already-open prompt yourself before confirming.
+
 Return does not answer approvals, select review findings, reset budgets or replay
 consumed/uncertain effects. Resolve the actual hold before returning. Changed
 session/owner identity or ambiguous control delivery requires inspection, not
