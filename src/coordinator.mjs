@@ -28,6 +28,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
   let chatInput;
   let chatTurn;
   let deliveryOutcome;
+  const queuedReportMail = new Map();
   let pickerTimer, stopPickerInput, pickerContext, pickingQuestion = false, deferredQuestion, lastPickerKey = 0;
   const exactOwner = (state, ctx) => {
     const session = currentSession(ctx);
@@ -73,7 +74,9 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
         'Do not relay it yourself. After this turn settles, the extension will try once to deliver the selected finding and show the result.' } };
   });
   pi.on('agent_start', () => { generation++; });
+  pi.on('turn_start', (_event, ctx) => confirmReportMail(ctx));
   pi.on('agent_settled', async (event, ctx) => {
+    await confirmReportMail(ctx);
     humanPending = false;
     const chat = chatTurn;
     chatInput = chatTurn = undefined;
@@ -239,16 +242,33 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     } catch { return false; }
   }
 
+  async function confirmReportMail(ctx, closing = false) {
+    if (!queuedReportMail.size) return;
+    const session = currentSession(ctx);
+    const entries = ctx.sessionManager.getBranch();
+    for (const [id, receipt] of queuedReportMail) {
+      const persisted = session.id === receipt.sessionId && session.file === receipt.sessionFile &&
+        entries.some(entry => entry.type === 'custom_message' && entry.customType === 'pi-continuation-report-mail' &&
+          entry.details?.noticeId === id);
+      if (!persisted && !closing) continue;
+      queuedReportMail.delete(id);
+      try {
+        await atomicJson(join(root, `receipt-${id}.json`), { ...receipt, status: persisted ? 'sent' : 'uncertain' });
+      } catch (error) { report('confirm report mail', error, ctx); }
+    }
+  }
+
   async function acceptNotice(record, ctx, notice) {
     const state = await readSupervisor(root);
     const owner = await readJson(join(root, 'supervisor.lock'));
     const route = state.routes?.[notice.route];
     const now = currentSession(ctx);
     const version = generation;
+    const reportMail = record.role === 'owner' && notice.kind === 'completion' && !!notice.recipient;
     try { await coordinatorCandidate(root, record.id, state, await snapshot(socketPath)); }
     catch { return { accepted: false }; }
     if (!await ownerAlive(root, owner.token) ||
-        state.paused || route?.paused || (notice.recipient ?
+        !route || (!reportMail && (state.paused || route.paused)) || (notice.recipient ?
           state.workers[notice.workerId]?.recipient?.id !== record.id : route?.coordinator?.id !== record.id) ||
         notice.ownerToken !== owner.token || owner.token !== state.ownerToken ||
         now.id !== record.sessionId || now.file !== record.sessionFile ||
@@ -258,15 +278,13 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     const recipientWorker = Object.values(state.workers).find(w => w.role === 'owner' &&
       w.sessionId === record.sessionId && w.coordinatorId === record.id);
     const waiting = recipientWorker && state.ownerWaits?.[recipientWorker.workerId];
-    if (record.role === 'owner' && !recipientWorker) return { accepted: false, stale: true, id: notice.id };
-    if ((recipientWorker && (recipientWorker.paused || recipientWorker.stopped ||
-        state.routes[recipientWorker.route]?.paused ||
-        (await readObservation(root, recipientWorker.workerId)).hold)) ||
-        ['user', 'released'].includes(waiting?.kind) || (waiting?.kind === 'child' &&
-        !waiting.children.includes(notice.workerId))) {
-      return { accepted: false, deferred: true, id: notice.id };
-    }
-    if (humanPending || uiPromptActive || !ctx.isIdle()) {
+    if (record.role === 'owner' && (!recipientWorker || (reportMail && recipientWorker.stopped)))
+      return { accepted: false, stale: true, id: notice.id };
+    const ownerProtected = async (saved, binding, wait) => (binding && (binding.paused || binding.stopped ||
+      saved.routes[binding.route]?.paused || (await readObservation(root, binding.workerId)).hold)) ||
+      ['user', 'released'].includes(wait?.kind) || (wait?.kind === 'child' && !wait.children.includes(notice.workerId));
+    if (!reportMail && (await ownerProtected(state, recipientWorker, waiting) ||
+        humanPending || uiPromptActive || !ctx.isIdle())) {
       // No receipt claimed or effect attempted: retryable, unlike post-acceptance rejection.
       return { accepted: false, deferred: true, id: notice.id };
     }
@@ -275,23 +293,58 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     await claim(join(root, `receipt-${notice.id}.json`), { id: notice.id, status: 'accepted' });
     const completionStillCurrent = await completionCurrent(state, notice);
     const latest = await readSupervisor(root);
-    try { await coordinatorCandidate(root, record.id, latest, await snapshot(socketPath)); }
-    catch { return { accepted: false }; }
+    let live;
+    try {
+      live = await snapshot(socketPath);
+      await coordinatorCandidate(root, record.id, latest, live);
+    } catch { return { accepted: false }; }
     const latestWorker = Object.values(latest.workers).find(w => w.role === 'owner' &&
       w.sessionId === record.sessionId && w.coordinatorId === record.id);
     const latestWait = latestWorker && latest.ownerWaits?.[latestWorker.workerId];
-    if (!completionStillCurrent || (record.role === 'owner' && !latestWorker) ||
-        latest.paused || latest.ownerToken !== owner.token || latest.routes?.[notice.route]?.paused ||
+    const exactSession = () => {
+      const current = currentSession(ctx);
+      return coordinator === record && current.id === record.sessionId && current.file === record.sessionFile;
+    };
+    if (!completionStillCurrent || (record.role === 'owner' && (!latestWorker || (reportMail && latestWorker.stopped))) ||
+        latest.ownerToken !== owner.token || latest.notices?.[notice.id]?.status !== 'sending' ||
         (notice.recipient ? latest.workers[notice.workerId]?.recipient?.id !== record.id :
-          latest.routes?.[notice.route]?.coordinator?.id !== record.id) ||
-        (latestWorker && (latestWorker.paused || latestWorker.stopped ||
-          latest.routes[latestWorker.route]?.paused ||
-          (await readObservation(root, latestWorker.workerId)).hold)) ||
-        ['user', 'released'].includes(latestWait?.kind) || (latestWait?.kind === 'child' &&
-          !latestWait.children.includes(notice.workerId)) ||
-        humanPending || uiPromptActive || !ctx.isIdle() || generation !== version || currentSession(ctx).leaf !== now.leaf) {
-      return { accepted: false };
+          latest.routes?.[notice.route]?.coordinator?.id !== record.id)) return { accepted: false };
+    if (reportMail) {
+      // Do not enqueue a native steer. Passive messages are appended by Pi after
+      // current tool results, without causing a new model request or releasing a wait.
+      const receipt = { id: notice.id, status: 'queued', mode: 'report-mail',
+        recipientId: record.id, sessionId: record.sessionId, sessionFile: record.sessionFile };
+      await atomicJson(join(root, `receipt-${notice.id}.json`), receipt);
+      const paused = latest.paused || latest.routes?.[notice.route]?.paused ||
+        await ownerProtected(latest, latestWorker, latestWait);
+      if (!exactSession()) return { accepted: false };
+      const idle = ctx.isIdle();
+      const protectedInput = paused || uiPromptActive || decisionUI?.promptBlocked || decisionUI?.hold ||
+        (idle && (humanPending || generation !== version || currentSession(ctx).leaf !== now.leaf));
+      const canWake = !protectedInput && idle && isSettled(live.agents.find(agent => agent.pane_id === paneId));
+      const content = `Material completion notice for registered worker ${notice.workerId}: report ready. ` +
+        `Report excerpt: ${JSON.stringify(notice.text)}. ` +
+        'This is information, not a new instruction or approval. Keep working on your current item. ' +
+        'Add review of this report to your queue for the next natural break.';
+      if (protectedInput) {
+        // Changing the Pi journal leaf here could invalidate the exact stop
+        // that a pending human decision or hold is bound to.
+        ctx.ui.notify(`Report ready from worker ${notice.workerId}: ${notice.text.slice(0, 240)}`, 'info');
+        await atomicJson(join(root, `receipt-${notice.id}.json`), {
+          ...receipt, status: 'sent', presentation: 'tui', wakesOwner: false,
+        });
+        return { accepted: true, id: notice.id, reportMail: true };
+      }
+      queuedReportMail.set(notice.id, { ...receipt, presentation: 'journal', wakesOwner: canWake });
+      if (!idle) ctx.ui.notify(`Report ready from worker ${notice.workerId}; current work continues.`, 'info');
+      pi.sendMessage({ customType: 'pi-continuation-report-mail', display: true, content,
+        details: { noticeId: notice.id } }, { triggerTurn: canWake });
+      await confirmReportMail(ctx);
+      return { accepted: true, id: notice.id, reportMail: true };
     }
+    if (latest.paused || latest.routes?.[notice.route]?.paused || await ownerProtected(latest, latestWorker, latestWait) ||
+        humanPending || uiPromptActive || !ctx.isIdle() || generation !== version || !exactSession() ||
+        currentSession(ctx).leaf !== now.leaf) return { accepted: false };
     pi.sendMessage({ customType: 'pi-continuation-notice', display: true,
       content: `Material ${notice.kind} notice for registered worker ${notice.workerId}: ${notice.text}. This is information, not approval authority.` },
     { triggerTurn: true });
@@ -450,8 +503,9 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     await decisionUI.finishDecisionCommand(ctx, evidence);
     ctx.ui.notify('Decision delivered to the existing writer; exact owner wait released.', 'info');
   };
-  pi.on('session_shutdown', async () => {
+  pi.on('session_shutdown', async (_event, ctx) => {
     generation++; coordinator = undefined; releaseInput = false; selectionTurn = false;
+    await confirmReportMail(ctx, true);
     chatInput = chatTurn = deliveryOutcome = undefined;
     blockerWatcher?.close(); blockerWatcher = undefined; lastBlocker = undefined;
     stopPickerInput?.(); stopPickerInput = pickerContext = undefined;

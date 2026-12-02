@@ -2705,10 +2705,8 @@ test('P6 same-workspace sibling owners receive only their assigned notices; user
   writer.assistant('Implementation complete with evidence.');
   await writer.emit('agent_settled');
   const writerStop = await readJson(join(f.root, `observation-${first.workerId}.json`));
-  const writerCheckpoint = await readFile(final.workers[first.workerId].checkpoint, 'utf8');
   const deferred = await f.supervisor.dispose({ workerId: first.workerId, stop: writerStop.stop,
-    action: 'notify', kind: 'completion', evidence: 'Implementation complete with evidence.',
-    reportHash: checkpointHash(writerCheckpoint) });
+    action: 'notify', kind: 'blocker', evidence: 'Implementation complete with evidence.' });
   assert.match(deferred.content[0].text, /Material notice pending/);
   assert.equal(f.worker.messages.length, 0);
   assert.equal(other.messages.length, 1);
@@ -2753,6 +2751,60 @@ test('P6 same-workspace sibling owners receive only their assigned notices; user
   assert.equal((await f.state()).ownerWaits[f.workerId()], undefined);
   assert.equal(Object.values((await f.state()).notices).find(n => n.workerId === first.workerId)?.status, 'sent');
   assert.equal((await readJson(join(f.root, `receipt-${pendingNotice.id}.json`))).status, 'sent');
+});
+
+for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives without waking a ${mode} owner`, async t => {
+  const f = await fixture(t);
+  await registerManualOwner(f.worker);
+  await f.workerStart();
+  await f.authorize();
+  const child = (await f.worker.spawn(task)).details;
+  if (mode === 'decision') await f.worker.wait({ kind: 'user' });
+  if (mode === 'paused') await f.supervisorCommand(`pause worker ${f.workerId()}`);
+  if (mode === 'busy') {
+    f.worker.ctx.isIdle = () => false;
+    f.agents.find(agent => agent.pane_id === 'w:p1').agent_status = 'working';
+    await f.worker.emit('input', { source: 'interactive', text: 'Keep checking citations.' });
+    await f.worker.emit('agent_start');
+  }
+  const before = await f.state();
+  const ownerLeaf = f.worker.ctx.sessionManager.getLeafId();
+  const worker = f.children[0].native;
+  worker.assistant('Report ready with evidence.');
+  await worker.emit('agent_settled');
+  const observed = await readJson(join(f.root, `observation-${child.workerId}.json`));
+  const result = await f.supervisor.dispose({ workerId: child.workerId, stop: observed.stop,
+    action: 'notify', kind: 'completion', evidence: 'Report ready with evidence.',
+    reportHash: checkpointHash(await readFile(before.workers[child.workerId].checkpoint, 'utf8')) });
+  assert.match(result.content[0].text, mode === 'busy' ? /Material notice sending/ : /Material notice sent/);
+  const { id } = Object.values((await f.state()).notices)[0];
+  const path = join(f.root, `receipt-${id}.json`);
+  if (mode === 'busy') {
+    assert.equal(f.worker.messages.length, 1);
+    const [message, options] = f.worker.messages[0];
+    assert.equal(options.triggerTurn, false);
+    assert.match(message.content, /Keep working on your current item/);
+    assert.match(message.content, /next natural break/);
+    assert.equal((await readJson(path)).status, 'queued');
+    assert.ok(f.worker.notifications.some(([text]) => text.includes('current work continues')));
+    await f.worker.emit('turn_start');
+    assert.equal((await readJson(path)).status, 'queued', 'without a journal entry, no delivered receipt');
+    f.worker.persistReportMail(message);
+    await f.worker.emit('turn_start');
+    for (let i = 0; i < 50 && (await f.state()).notices[id].status !== 'sent'; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(f.worker.messages.length, 1);
+  } else {
+    assert.equal(f.worker.messages.length, 0);
+    assert.ok(f.worker.notifications.some(([text]) => text.includes('Report ready with evidence.')));
+    assert.equal((await readJson(path)).presentation, 'tui');
+    assert.equal(f.worker.ctx.sessionManager.getLeafId(), ownerLeaf, 'mail must not invalidate an exact decision stop');
+  }
+  assert.equal((await readJson(path)).status, 'sent');
+  const after = await f.state();
+  assert.equal(after.notices[id].status, 'sent');
+  assert.deepEqual(after.ownerWaits, before.ownerWaits);
+  assert.equal(after.workers[f.workerId()].paused, before.workers[f.workerId()].paused);
 });
 
 test('P5 read-only exact-task claims prevent duplicate dispatch under another key without relying on writer exclusion', async t => {

@@ -62,11 +62,19 @@ export async function startFixture(t, { blank = false, sessionManagerFactory, st
       if (entries.some(e => e.type === 'message' && ['user', 'assistant'].includes(e.message.role)))
         writeFileSync(file, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
     };
+    const persistReportMail = message => {
+      const { customType, content, display, details } = message;
+      if (manager) manager.appendCustomMessageEntry(customType, content, display, details);
+      else append({ type: 'custom_message', customType, content, display, details });
+    };
     const pi = { on: (name, fn) => handlers.set(name, [...(handlers.get(name) ?? []), fn]),
       registerCommand: (name, command) => commands.set(name, command.handler),
       registerTool: tool => tools.set(tool.name, tool.execute),
       appendEntry: (customType, data) => append({ type: 'custom', customType, data }),
-      sendMessage: (...args) => messages.push(args),
+      sendMessage: (message, options) => {
+        messages.push([message, options]);
+        if (ctx.isIdle() && message.customType === 'pi-continuation-report-mail') persistReportMail(message);
+      },
       sendUserMessage: message => {
         if (!options.allowTask) assert.fail('Start enrollment must not send another task');
         options.onTask?.(message);
@@ -78,7 +86,8 @@ export async function startFixture(t, { blank = false, sessionManagerFactory, st
         });
       } };
     const continuation = bindContinuation(pi, { root, socketPath, paneId, ...options });
-    const result = { pi, ctx, id, file, continuation, get entries() { return manager?.getEntries() ?? entries; },
+    const result = { pi, ctx, id, file, continuation, persistReportMail,
+      get entries() { return manager?.getEntries() ?? entries; },
       messages, notifications, confirmations,
       confirm: value => { confirm = value; },
       select: value => { selection = value; },

@@ -247,26 +247,63 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       delete state.handled[notice.workerId];
     await commit();
   };
+  const noticeOwner = notice => notice.recipient && Object.entries(state.workers).find(([, worker]) =>
+    worker.role === 'owner' && worker.coordinatorId === notice.recipient.id &&
+    worker.sessionId === notice.recipient.sessionId);
+  const markNoticeSent = async (notice, owner, wakesOwner) => {
+    notice.status = 'sent';
+    if (wakesOwner && owner && state.ownerWaits[owner[0]]?.kind === 'child' &&
+        state.ownerWaits[owner[0]].children.includes(notice.workerId)) {
+      await acknowledgeWaitingOwner(owner[0]);
+      delete state.ownerWaits[owner[0]];
+    }
+  };
+  const settleReportMail = async () => {
+    let changed = false;
+    for (const notice of Object.values(state.notices)) {
+      if (notice.status !== 'sending' || notice.kind !== 'completion' || !notice.recipient) continue;
+      let receipt;
+      try { receipt = await readJson(join(root, `receipt-${notice.id}.json`)); }
+      catch (error) {
+        if (error.code !== 'ENOENT') report('read report mail receipt', error, diagnosticContext);
+        continue;
+      }
+      if (!reportMailReceipt(notice, receipt)) continue;
+      if (receipt.status === 'sent') {
+        await markNoticeSent(notice, noticeOwner(notice), receipt.wakesOwner === true);
+      } else if (receipt.status === 'uncertain' || (lastSnapshot &&
+          !sameOccupant(lastSnapshot.agents.find(a => a.pane_id === notice.recipient.paneId), notice.recipient))) {
+        if (state.workers[notice.workerId]) pauseWorker(state, notice.workerId);
+        notice.status = 'uncertain';
+      } else continue;
+      changed = true;
+    }
+    return changed;
+  };
+  const reportMailReceipt = (notice, receipt) => receipt.mode === 'report-mail' && receipt.id === notice.id &&
+    receipt.recipientId === notice.recipient?.id && receipt.sessionId === notice.recipient.sessionId &&
+    receipt.sessionFile === notice.recipient.sessionFile;
   const flushNotices = async () => {
-    if (!active() || !allowExperimentalActivation || !subscriptionLive || state.paused || !lastSnapshot) return;
+    if (!active() || !allowExperimentalActivation || !subscriptionLive || !lastSnapshot) return;
+    if (await settleReportMail()) await commit();
     for (const notice of Object.values(state.notices ?? {})) {
       // Historical abandonment retains unknown pending outcomes for inspection,
       // but a later route coordinator must never replay a retired sender's notice.
       if (notice.status !== 'pending' || !state.workers[notice.workerId]) continue;
       const route = state.routes[notice.route];
       const recipient = notice.recipient ?? route?.coordinator;
-      if (!route || route.paused || !recipient ||
+      if (!route || !recipient ||
           (notice.recipient && state.workers[notice.workerId]?.recipient?.id !== recipient.id)) continue;
-      const owner = notice.recipient && Object.entries(state.workers).find(([, worker]) =>
-        worker.role === 'owner' && worker.coordinatorId === recipient.id &&
-        worker.sessionId === recipient.sessionId);
-      if (owner && ['user', 'released'].includes(state.ownerWaits[owner[0]]?.kind)) continue;
+      const owner = noticeOwner(notice);
+      const reportMail = notice.kind === 'completion' && owner && !owner[1].stopped;
+      if (!reportMail && (state.paused || route.paused ||
+          (owner && ['user', 'released'].includes(state.ownerWaits[owner[0]]?.kind)))) continue;
       const agent = lastSnapshot.agents.find(a => a.pane_id === recipient.paneId);
       if (!sameOccupant(agent, recipient)) {
         if (notice.recipient) { pauseWorker(state, notice.workerId); await commit(); }
         continue;
       }
-      if (!isSettled(agent)) continue;
+      if (!reportMail && !isSettled(agent)) continue;
       if (notice.kind === 'completion') {
         try {
           const latest = await readObservation(root, notice.workerId);
@@ -301,12 +338,16 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           continue;
         }
         const saved = await readJson(join(root, `receipt-${notice.id}.json`));
-        if (!receipt.accepted || receipt.id !== notice.id || saved.status !== 'sent') throw new Error('Notice delivery uncertain');
-        notice.status = 'sent';
-        if (owner && state.ownerWaits[owner[0]]?.kind === 'child' &&
-            state.ownerWaits[owner[0]].children.includes(notice.workerId)) {
-          await acknowledgeWaitingOwner(owner[0]);
-          delete state.ownerWaits[owner[0]];
+        if (!receipt.accepted || receipt.id !== notice.id) throw new Error('Notice delivery uncertain');
+        if (receipt.reportMail) {
+          if (!reportMailReceipt(notice, saved)) throw new Error('Report mail receipt identity mismatch');
+          // Native Pi acceptance is not evidence that the custom entry is yet in the session.
+          if (saved.status === 'queued') continue;
+          if (saved.status !== 'sent') throw new Error('Report mail delivery uncertain');
+          await markNoticeSent(notice, owner, saved.wakesOwner === true);
+        } else {
+          if (saved.status !== 'sent') throw new Error('Notice delivery uncertain');
+          await markNoticeSent(notice, owner, true);
         }
       } catch (error) {
         if (error.code === 'OWNERSHIP_FENCE') {
@@ -1146,6 +1187,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
             }
           }
           await recoverSentActions();
+          await settleReportMail();
           recoverUncertain(state);
           if (!allowExperimentalActivation) state.paused = true;
           state.ownerToken = token;
@@ -1155,7 +1197,11 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           startAnnotations(ctx);
           watcher = watch(root, (_event, filename) => {
             // Own state/receipt writes must not retry a deferred notice in a hot loop.
-            if (filename && /^(observation|spawn)-[a-f0-9-]{36}\.json$/.test(filename.toString()))
+            if (!filename) return;
+            const name = filename.toString();
+            const receipt = /^receipt-([a-f0-9-]{36})\.json$/.exec(name);
+            if (/^(observation|spawn)-[a-f0-9-]{36}\.json$/.test(name) ||
+                (receipt && state.notices[receipt[1]]?.status === 'sending'))
               void queue(() => wake(ctx));
           });
           void queue(() => wake(ctx));
