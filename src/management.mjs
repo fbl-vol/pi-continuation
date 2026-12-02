@@ -310,11 +310,13 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
         const manualCoordinator = coordinator.manualRegistration(ctx, view.running ? view.state : undefined);
         if (!current()) refuse('Session changed while reading supervision');
         const cancelStart = worker.captureStartCancellation(ctx);
+        const stopOwn = 'Stop supervision for this session';
         const choices = ['Delivery preferences',
           ...(cancelStart ? ['Cancel pending Start/Return'] : []),
           ...(view.own?.binding.role === 'owner' ? ['This assignment: delivery'] : []),
           ...(reviewerRecovery?.available ? ['Restore read-only reviewer delegation'] : []),
           ...(view.own ? ['This session: details'] : []),
+          ...(view.running && view.own?.current && !view.own.binding.stopped ? [stopOwn] : []),
           ...(view.own?.current && ['idle', 'done'].includes(view.own.agent?.agent_status) &&
             worker.hold && view.own.observation?.hold ? ['Clear this session hold'] : []),
           ...(view.own?.current && ['idle', 'done'].includes(view.own.agent?.agent_status) &&
@@ -337,6 +339,8 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
           (supervisor.active && supervisor.observationStatus ? `\n${supervisor.observationStatus}` : '');
         const choice = await select(`${title}\nCurrent workers (${rows.length})`, choices, cancelStart);
         if (!choice || choice === 'Close') return await worker.finishReadOnlyMenu(ctx, menuEvidence);
+        if (choice === stopOwn)
+          return await requestControl(root, socketPath, paneId, ctx, worker, view, view.own, true, current);
         if (choice === 'Cancel pending Start/Return' && cancelStart) {
           cancelStart();
           if (current()) await worker.finishReadOnlyMenu(ctx, menuEvidence);

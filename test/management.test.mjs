@@ -207,13 +207,55 @@ test('the exact held worker clears its own report from /continuation without lif
   assert.equal(f.worker.confirmations.at(-1)[0], 'Clear worker hold?');
 });
 
+test('direct supervisor chat unpauses the exact worker without lifting independent scopes', async t => {
+  const f = await started(t);
+  const id = f.workerId();
+  snapshotPanes(f, [{ pane_id: f.agents[0].pane_id, label: 'Research worker' }]);
+  await f.supervisorCommand(`pause worker ${id}`);
+  await f.supervisorCommand('pause global');
+  const before = await f.state();
+  const approvals = f.supervisor.confirmations.length;
+  for (const source of ['rpc', 'extension'])
+    await f.supervisor.emit('input', { source, text: 'unpause Research worker' });
+  await f.supervisor.emit('input', { source: 'interactive', text: 'What would "unpause Research worker" do?' });
+  assert.equal((await f.state()).workers[id].paused, true);
+
+  await f.supervisor.emit('input', { source: 'interactive', text: 'Please unpause Research worker.' });
+  const after = await f.state();
+  assert.equal(after.workers[id].paused, false, JSON.stringify(f.supervisor.notifications));
+  assert.equal(after.paused, true);
+  assert.deepEqual(after.routes, before.routes);
+  assert.deepEqual(after.budgets, before.budgets);
+  assert.deepEqual(after.ownerWaits, before.ownerWaits);
+  assert.equal(f.supervisor.confirmations.length, approvals);
+  assert.equal(f.worker.messages.length, 0);
+});
+
+test('chat unpause rearms a paused stop so the approved queue can continue', async t => {
+  const f = await started(t);
+  const workerId = f.workerId();
+  const observation = await f.observation();
+  await f.supervisor.dispose({ workerId, stop: observation.stop, action: 'pause', evidence: observation.finalReply });
+  const paused = await f.state();
+  assert.equal(paused.workers[workerId].paused, true);
+  assert.equal(paused.handled[workerId], observation.stop);
+  await f.supervisor.emit('input', { source: 'interactive', text: `unpause ${workerId}` });
+  assert.match((await resume(f)).content[0].text, /Continuation delivered/);
+  assert.equal(f.worker.messages.length, 1);
+});
+
 test('retained Stop withdraws the active row; own Return preserves identity, spent budget and consumed stop', async t => {
   const f = await started(t);
   assert.match((await resume(f)).content[0].text, /Continuation delivered/);
   const before = await f.state();
   const observed = await f.observation();
   const checkpoint = before.workers[f.workerId()].checkpoint;
-  await ownAction(f, 'Stop supervising this worker');
+  f.worker.select((_title, choices) => {
+    assert.ok(choices.includes('Stop supervision for this session'), JSON.stringify(choices));
+    return 'Stop supervision for this session';
+  });
+  await f.worker.command('continuation', '');
+  await f.supervisor.emit('input', { source: 'interactive', text: `unpause ${f.workerId()}` });
   const stopped = await f.state();
   assert.equal(stopped.workers[f.workerId()].stopped, true, JSON.stringify(f.worker.notifications));
   assert.equal(stopped.workers[f.workerId()].paused, true);
