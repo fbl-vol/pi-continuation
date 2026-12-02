@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.17] - 2026-12-02
+
+- `/start-implementation` can retire a historical supervisor startup after one confirmation when the original Herdr terminal is gone and the current supervisor is healthy. It preserves the old attempt and its unknown outcome, then continues the new launch without retrying the old startup.
+
 ## [0.7.16] - 2026-12-02
 
 - **Start global supervision** reconnects the same live supervisor after a Herdr observation outage. It waits for a fresh snapshot and removes only its outage-imposed pause; independent pauses, holds, and uncertain deliveries remain protected.
