@@ -19,6 +19,7 @@ import { attentionContent } from './attention.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
 import { createAnnotations } from './annotations.mjs';
+import { displayName } from './status.mjs';
 import { checkWorkerHandoff, withWorkerHandoff } from './ownership.mjs';
 import { readWorkerRegistration, pinnedCheckpoint, workerCandidate, workerStartCandidate,
   coordinatorCandidate, requireReplaceableWorker } from './bindings.mjs';
@@ -1446,8 +1447,61 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     },
   });
 
-  pi.on('input', event => {
+  pi.on('input', async (event, ctx) => {
     if (event.source === 'interactive' || event.source === 'rpc') inputVersion++;
+    if (!active() || event.source !== 'interactive' || event.streamingBehavior || event.images?.length) return;
+    // Authorize one exact worker from native input, not a model's interpretation
+    // of quoted text, previous chat, or a worker's report.
+    const request = /^(?:please\s+)?unpause[ \t]+([^\r\n]+)$/i.exec(event.text.trim());
+    if (!request) return;
+    const name = request[1].replace(/[.!]$/, '').trim().toLowerCase();
+    const version = inputVersion;
+    const stillCurrent = () => active() && subscriptionLive && !promptActive && inputVersion === version;
+    try {
+      await queue(async () => {
+        if (!allowExperimentalActivation || !stillCurrent()) {
+          notify(ctx, 'Supervisor not ready; no worker unpaused', 'warning');
+          return;
+        }
+        const live = await snapshot(socketPath);
+        const matches = Object.values(state.workers).filter(binding => {
+          const agent = live.agents.find(item => item.pane_id === binding.paneId);
+          const pane = live.panes?.find(item => item.pane_id === binding.paneId);
+          return sameOccupant(agent, binding) && (binding.workerId === name ||
+            displayName(agent, '', pane?.label).toLowerCase() === name);
+        });
+        if (matches.length !== 1) {
+          notify(ctx, 'No unique current worker matches; use the exact worker ID', 'warning');
+          return;
+        }
+        const [binding] = matches;
+        const id = binding.workerId;
+        const disposition = state.dispositions[id];
+        const decisionHeld = disposition?.action === 'decision' &&
+          unresolvedDecisionAtStop(disposition, (await readObservation(root, id)).stop);
+        if (binding.stopped || state.inflight[id] || binding.failure || state.ownerWaits[id] || decisionHeld ||
+            Object.values(state.notices).some(n => n.workerId === id && n.status === 'uncertain')) {
+          notify(ctx, 'Worker stopped or requires inspection; no pause changed', 'warning');
+          return;
+        }
+        await withWorkerHandoff(root, id, binding, {}, async () => {
+          const latest = await snapshot(socketPath);
+          if (!stillCurrent() || !sameOccupant(latest.agents.find(a => a.pane_id === binding.paneId), binding)) {
+            notify(ctx, 'Worker or supervisor changed; no pause changed', 'warning');
+            return;
+          }
+          binding.paused = false;
+          if (binding.reason === 'Explicit worker pause') delete binding.reason;
+          await commit();
+          notify(ctx, 'Worker unpaused. Separate holds and other scopes are unchanged.', 'info');
+        });
+      });
+      await reconcile(ctx);
+    } catch (error) {
+      report('unpause worker', error, ctx);
+      notify(ctx, 'Could not verify unpause; inspect supervision status', 'warning');
+    }
+    return { action: 'handled' };
   });
   pi.on('ui_prompt_start', () => { promptActive = true; inputVersion++; });
   pi.on('ui_prompt_end', () => { promptActive = false; });

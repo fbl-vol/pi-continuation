@@ -79,8 +79,11 @@ observations stay visibly unknown in Current workers, not hidden as old history.
 Browsing never deletes registrations, resets history or activates scopes. Published
 v0.3.0 uses the earlier flat list.
 
-- **Pause** changes only the selected worker and leaves it listed. Global controls
-  are available in the actual supervisor; their confirmations remain explicit.
+- **Pause** changes only the selected worker and leaves it listed. In the actual
+  supervisor's chat, type `unpause <worker label or ID>` to lift just that pause
+  without a second confirmation. Separate holds and workspace/global pauses remain.
+- In a supervised pane, choose **Stop supervision for this session** directly
+  from `/continuation`. A stopped session cannot be returned by chat unpause.
 - **Stop supervising** withdraws the exact worker from the active list but retains
   its identity, checkpoint, history, spent budgets, handled stops and receipts.
   It refuses unresolved continuation, notices or delegated startup. This is not
