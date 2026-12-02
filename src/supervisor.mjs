@@ -1490,7 +1490,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
             notify(ctx, 'Worker or supervisor changed; no pause changed', 'warning');
             return;
           }
-          binding.paused = false;
+          setScopePaused(state, 'worker', id, false);
           if (binding.reason === 'Explicit worker pause') delete binding.reason;
           await commit();
           notify(ctx, 'Worker unpaused. Separate holds and other scopes are unchanged.', 'info');

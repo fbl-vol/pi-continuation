@@ -231,6 +231,19 @@ test('direct supervisor chat unpauses the exact worker without lifting independe
   assert.equal(f.worker.messages.length, 0);
 });
 
+test('chat unpause rearms a paused stop so the approved queue can continue', async t => {
+  const f = await started(t);
+  const workerId = f.workerId();
+  const observation = await f.observation();
+  await f.supervisor.dispose({ workerId, stop: observation.stop, action: 'pause', evidence: observation.finalReply });
+  const paused = await f.state();
+  assert.equal(paused.workers[workerId].paused, true);
+  assert.equal(paused.handled[workerId], observation.stop);
+  await f.supervisor.emit('input', { source: 'interactive', text: `unpause ${workerId}` });
+  assert.match((await resume(f)).content[0].text, /Continuation delivered/);
+  assert.equal(f.worker.messages.length, 1);
+});
+
 test('retained Stop withdraws the active row; own Return preserves identity, spent budget and consumed stop', async t => {
   const f = await started(t);
   assert.match((await resume(f)).content[0].text, /Continuation delivered/);
