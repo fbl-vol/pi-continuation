@@ -156,8 +156,12 @@ A definite Herdr busy refusal before input submission is recorded without leavin
 an unresolved startup fence if the readiness window expires. Definitive refusal
 and bootstrap activation are recorded under the same per-attempt fence. A later
 explicit launch can reconcile matching durable refusal evidence without replaying
-the old attempt. Legacy `start-requested` records without that proof still block,
-even when the pane is absent.
+the old attempt. For a historical `start-requested` record without a saved Pi
+session, explicit `/start-implementation` can offer to retire the exact attempt
+if Herdr confirms the original terminal is gone and the current supervisor is
+healthy. Confirm once to archive the pending marker and continue the new launch.
+The old startup outcome remains unknown; nothing is retried and no pauses are
+lifted by retirement. If the evidence changes, the pending marker stays in place.
 This is not automatic enrollment on package installation and does not waive
 user decisions, independent pauses or review holds. The v0.5.0 release still
 requires a running supervisor before owner launch.
