@@ -68,6 +68,8 @@ test('subscribe before snapshot; overlapping events cause another authoritative 
   const socketPath = process.platform === 'win32' ? `test-${randomUUID()}` : join(directory, 'herdr.sock');
   let subscription;
   let reads = 0;
+  const secondRead = Promise.withResolvers();
+  const replyToSecond = Promise.withResolvers();
   const server = net.createServer(socket => socket.once('data', chunk => {
     const req = JSON.parse(chunk.toString());
     if (req.method === 'events.subscribe') {
@@ -79,23 +81,31 @@ test('subscribe before snapshot; overlapping events cause another authoritative 
     } else {
       assert.equal(req.method, 'session.snapshot');
       reads++;
-      if (reads === 1) subscription.write(JSON.stringify({ event: 'pane.agent_status_changed', data: {} }) + '\n');
-      socket.write(JSON.stringify({ id: req.id, result: { type: 'session_snapshot',
-        snapshot: { protocol: 22, agents: [{ pane_id: `p${reads}` }] } } }) + '\n');
+      const read = reads;
+      const reply = () => socket.write(JSON.stringify({ id: req.id, result: { type: 'session_snapshot',
+        snapshot: { protocol: 22, agents: [{ pane_id: `p${read}` }] } } }) + '\n');
+      if (read === 1) {
+        subscription.write(JSON.stringify({ event: 'pane.agent_status_changed', data: {} }) + '\n', reply);
+      } else {
+        secondRead.resolve();
+        void replyToSecond.promise.then(reply);
+      }
     }
   }));
   try {
     await new Promise(resolve => server.listen(endpoint(socketPath), resolve));
     const seen = [];
-    let close;
-    await new Promise((resolve, reject) => {
-      close = observe(socketPath, state => {
-        seen.push(state.agents[0].pane_id);
-        if (seen.length === 2) resolve();
-      }, reject, ['w1:p1']);
-    });
-    close();
-    assert.deepEqual(seen, ['p1', 'p2']);
+    const close = observe(socketPath, state => seen.push(state.agents[0].pane_id), () => {}, ['w1:p1']);
+    try {
+      let ready = false;
+      const observed = close.ready.then(() => { ready = true; });
+      await Promise.race([secondRead.promise, observed]);
+      assert.deepEqual(seen, ['p1']);
+      assert.equal(ready, false, 'the first snapshot was invalidated before it arrived');
+      replyToSecond.resolve();
+      await observed;
+      assert.deepEqual(seen, ['p1', 'p2']);
+    } finally { close(); }
   } finally {
     subscription?.destroy();
     await new Promise(resolve => server.close(resolve));

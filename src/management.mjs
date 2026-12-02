@@ -274,7 +274,17 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
         }
       };
       try {
-        const view = await managementSnapshot(root, socketPath, ctx);
+        let view;
+        try { view = await managementSnapshot(root, socketPath, ctx); }
+        catch (error) {
+          if (!supervisor.active || !supervisor.observationUnavailable) throw error;
+          // The local owner can still offer repair while Herdr's snapshot is unavailable.
+          const choice = await select(`Continuation · ${supervisor.observationStatus}`,
+            ['Start global supervision', 'Pause global supervision', 'Close']);
+          if (choice === 'Start global supervision') return await supervisor.command('start', ctx);
+          if (choice === 'Pause global supervision') return await supervisor.command('pause global', ctx);
+          return;
+        }
         if (!current()) refuse('Session changed while reading supervision');
         const freshView = async row => {
           const fresh = await managementSnapshot(root, socketPath, ctx);
@@ -323,7 +333,8 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
           ...(!worker.registered && !view.own && !supervisor.active ? ['Register with an existing checkpoint'] : []),
           ...(supervisor.active ? ['Manual supervisor controls'] :
             !view.running && !worker.registered ? ['Claim supervisor for manual bindings'] : []), 'Close'];
-        const title = `Continuation · ${here}${view.running ? '' : ' · supervisor unavailable'}`;
+        const title = `Continuation · ${here}${view.running ? '' : ' · supervisor unavailable'}` +
+          (supervisor.active && supervisor.observationStatus ? `\n${supervisor.observationStatus}` : '');
         const choice = await select(`${title}\nCurrent workers (${rows.length})`, choices, cancelStart);
         if (!choice || choice === 'Close') return await worker.finishReadOnlyMenu(ctx, menuEvidence);
         if (choice === 'Cancel pending Start/Return' && cancelStart) {
@@ -406,6 +417,8 @@ export function bindManagement(pi, worker, supervisor, coordinator, { root = def
           await freshView(selected.row);
           return supervisor.command(selected.command, ctx);
         }
+        if (choice === 'Start global supervision' && supervisor.active && supervisor.observationUnavailable)
+          return await supervisor.command('start', ctx);
         await freshView();
         if (choice === 'Claim supervisor for manual bindings' && !view.running && !worker.registered)
           return supervisor.command('init', ctx);
