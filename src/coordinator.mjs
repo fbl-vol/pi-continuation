@@ -219,6 +219,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     try {
       const record = await readJson(join(root, `coordinator-${entry.id}.json`));
       if (record.sessionId !== entry.sessionId || record.sessionFile !== currentSession(ctx).file) return;
+      if (record.role === 'owner') await restoreReportMail(record, ctx);
       close = await listen(record, ctx);
       coordinator = record;
       watchRollover(ctx);
@@ -240,6 +241,25 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       return checkpointHash(await readFile(await pinnedCheckpoint(root, notice.workerId, worker), 'utf8')) ===
         notice.reportHash;
     } catch { return false; }
+  }
+
+  async function restoreReportMail(record, ctx) {
+    try {
+      const state = await readSupervisor(root);
+      for (const notice of Object.values(state.notices)) {
+        if (notice.status !== 'sending' || notice.kind !== 'completion' || notice.recipient?.id !== record.id) continue;
+        let receipt;
+        try { receipt = await readJson(join(root, `receipt-${notice.id}.json`)); }
+        catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+        if (receipt.status === 'queued' && receipt.mode === 'report-mail' && receipt.id === notice.id &&
+            receipt.recipientId === record.id && receipt.sessionId === record.sessionId &&
+            receipt.sessionFile === record.sessionFile)
+          queuedReportMail.set(receipt.id, { ...receipt, presentation: 'journal' });
+      }
+      await confirmReportMail(ctx, true);
+    } catch (error) {
+      if (error.code !== 'ENOENT') report('restore report mail', error, ctx);
+    }
   }
 
   async function confirmReportMail(ctx, closing = false) {

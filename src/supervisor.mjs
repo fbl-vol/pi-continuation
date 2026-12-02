@@ -250,9 +250,9 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   const noticeOwner = notice => notice.recipient && Object.entries(state.workers).find(([, worker]) =>
     worker.role === 'owner' && worker.coordinatorId === notice.recipient.id &&
     worker.sessionId === notice.recipient.sessionId);
-  const markNoticeSent = async (notice, owner, wakesOwner) => {
+  const markNoticeSent = async (notice, owner, inOwnerContext) => {
     notice.status = 'sent';
-    if (wakesOwner && owner && state.ownerWaits[owner[0]]?.kind === 'child' &&
+    if (inOwnerContext && owner && state.ownerWaits[owner[0]]?.kind === 'child' &&
         state.ownerWaits[owner[0]].children.includes(notice.workerId)) {
       await acknowledgeWaitingOwner(owner[0]);
       delete state.ownerWaits[owner[0]];
@@ -270,7 +270,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       }
       if (!reportMailReceipt(notice, receipt)) continue;
       if (receipt.status === 'sent') {
-        await markNoticeSent(notice, noticeOwner(notice), receipt.wakesOwner === true);
+        await markNoticeSent(notice, noticeOwner(notice), receipt.presentation === 'journal');
       } else if (receipt.status === 'uncertain' || (lastSnapshot &&
           !sameOccupant(lastSnapshot.agents.find(a => a.pane_id === notice.recipient.paneId), notice.recipient))) {
         if (state.workers[notice.workerId]) pauseWorker(state, notice.workerId);
@@ -344,7 +344,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           // Native Pi acceptance is not evidence that the custom entry is yet in the session.
           if (saved.status === 'queued') continue;
           if (saved.status !== 'sent') throw new Error('Report mail delivery uncertain');
-          await markNoticeSent(notice, owner, saved.wakesOwner === true);
+          await markNoticeSent(notice, owner, saved.presentation === 'journal');
         } else {
           if (saved.status !== 'sent') throw new Error('Notice delivery uncertain');
           await markNoticeSent(notice, owner, true);

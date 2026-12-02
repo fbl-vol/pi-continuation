@@ -2762,6 +2762,7 @@ for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives 
   if (mode === 'decision') await f.worker.wait({ kind: 'user' });
   if (mode === 'paused') await f.supervisorCommand(`pause worker ${f.workerId()}`);
   if (mode === 'busy') {
+    await f.worker.wait({ kind: 'child', children: [child.workerId] });
     f.worker.ctx.isIdle = () => false;
     f.agents.find(agent => agent.pane_id === 'w:p1').agent_status = 'working';
     await f.worker.emit('input', { source: 'interactive', text: 'Keep checking citations.' });
@@ -2803,8 +2804,36 @@ for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives 
   assert.equal((await readJson(path)).status, 'sent');
   const after = await f.state();
   assert.equal(after.notices[id].status, 'sent');
-  assert.deepEqual(after.ownerWaits, before.ownerWaits);
+  if (mode === 'busy') assert.equal(after.ownerWaits[f.workerId()], undefined, 'journal delivery satisfies the matching child wait');
+  else assert.deepEqual(after.ownerWaits, before.ownerWaits);
   assert.equal(after.workers[f.workerId()].paused, before.workers[f.workerId()].paused);
+});
+
+for (const persisted of [true, false]) test(`P6 coordinator restore reconciles queued mail with ${persisted ? 'matching' : 'no'} journal entry`, async t => {
+  const f = await fixture(t);
+  await registerManualOwner(f.worker);
+  await f.workerStart();
+  await f.authorize();
+  const child = (await f.worker.spawn(task)).details;
+  const state = await f.state();
+  const { recipient } = state.workers[child.workerId];
+  const id = randomUUID();
+  const path = join(f.root, `receipt-${id}.json`);
+  await f.supervisor.emit('session_shutdown');
+  await f.worker.emit('session_shutdown');
+  // Retained crash window: the extension has no in-memory queue, while Pi may
+  // already have appended its native custom entry to the exact saved session.
+  state.notices[id] = { id, kind: 'completion', status: 'sending', recipient,
+    workerId: child.workerId, route: state.workers[child.workerId].route, stop: randomUUID(),
+    reportHash: 'a'.repeat(64), text: 'Child report excerpt' };
+  await atomicJson(join(f.root, 'supervisor.json'), state);
+  await atomicJson(path, { id, status: 'queued', mode: 'report-mail', recipientId: recipient.id,
+    sessionId: recipient.sessionId, sessionFile: recipient.sessionFile });
+  f.worker.persistReportMail({ customType: 'pi-continuation-report-mail', display: true,
+    content: 'Child report excerpt', details: { noticeId: persisted ? id : randomUUID() } });
+  await f.worker.emit('session_start');
+  assert.equal((await readJson(path)).status, persisted ? 'sent' : 'uncertain');
+  assert.equal(f.worker.messages.length, 0, 'restoring receipt evidence must never resend mail');
 });
 
 test('P5 read-only exact-task claims prevent duplicate dispatch under another key without relying on writer exclusion', async t => {
