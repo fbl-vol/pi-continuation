@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.16] - 2026-12-02
+
+- **Start global supervision** reconnects the same live supervisor after a Herdr observation outage. It waits for a fresh snapshot and removes only its outage-imposed pause; independent pauses, holds, and uncertain deliveries remain protected.
+- Confirm worker **Join** or **Return** once, up front. If Pi is busy, the request waits for the session to settle without another confirmation. You can cancel it in `/continuation`; a new interruption or prompt invalidates it.
+
 ## [0.7.15] - 2026-11-30
 
 - After a crash, `/continuation` → **Start supervisor here** can recover the stale lock if the recorded process is gone and the IPC endpoint is not listening. Uncertain ownership still blocks startup. Worker pauses, approval holds, and uncertain deliveries remain protected.
