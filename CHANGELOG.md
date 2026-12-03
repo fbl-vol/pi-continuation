@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.18] - 2026-12-03
+
+- Type `unpause <worker label or ID>` in the supervisor chat to unpause that worker without a second confirmation. A supervised pane now offers **Stop supervision for this session** directly in `/continuation`. Unpause does not return a stopped worker or clear separate holds.
+- Completed child reports reach a working owner as non-interrupting mail. The owner sees an alert immediately and gets the report in context after its current tools finish, without an extra turn. Paused and decision-waiting owners see an alert without being woken or having their wait changed.
+
 ## [0.7.17] - 2026-12-02
 
 - `/start-implementation` can retire a historical supervisor startup after one confirmation when the original Herdr terminal is gone and the current supervisor is healthy. It preserves the old attempt and its unknown outcome, then continues the new launch without retrying the old startup.
