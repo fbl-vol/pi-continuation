@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createReadStream } from 'node:fs';
 import { access, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Type } from 'typebox';
 import { atomicJson, claim, defaultRoot, ensureRoot, readJson, release } from './store.mjs';
-import { isId, newSupervisor, readObservation, readSupervisor } from './contracts.mjs';
+import { isId, newSupervisor, ownerDecisionEvidence, readObservation, readSupervisor, selectedReviewFinding } from './contracts.mjs';
 import { deliveryFields, reviewFixPreferenceGuidance, readAssignmentDeliveryPreferences,
   readDeliveryPreferences } from './preferences.mjs';
 import { currentSession } from './session.mjs';
@@ -467,7 +468,7 @@ export async function delegatedStart(root, id, record, state, live) {
       record.start?.nonce !== spawn.id || record.delegationId !== spawn.id || state.paused ||
       state.routes[spawn.child.workspaceId]?.paused || !sameOccupant(live.agents.find(a => a.pane_id === record.paneId), spawn.child))
     refuse('Delegated enrollment is not the newly created exact child under its active owner/scope');
-  const authority = await delegationAuthority(root, spawn.authority, spawn.parent);
+  const authority = await delegatedTicketAuthority(root, spawn, state, live);
   requireDelegationParent(live, spawn.parent, !!authority.recovery);
   if (authority.grant.id !== spawn.grantId || authority.ownerToken !== spawn.ownerToken ||
       (authority.recovery ? spawn.role !== 'read-only' : spawn.role === 'writer' && authority.role === 'read-only'))
@@ -1404,16 +1405,407 @@ export async function unresolvedStartupForWorker(root, binding) {
   return null;
 }
 
-async function noRelatedStartup(root, bindings) {
+async function noRelatedStartup(root, bindings, exactReplacement) {
   for (const file of await readdir(root)) {
     if (!/^spawn-[a-f0-9-]{36}\.json$/.test(file)) continue;
     const attempt = await readJson(join(root, file));
     if (file !== `spawn-${attempt.id}.json` || !exactSessionReference(attempt.parent ?? {})) return false;
-    if (attempt.status === 'dispatched') continue;
+    if (attempt.status === 'dispatched' || (exactReplacement?.id === attempt.id &&
+        isDeepStrictEqual(attempt, exactReplacement))) continue;
     if ([attempt.parent, attempt.child].some(ref => ref && bindings.some(binding =>
       ref.sessionId === binding.sessionId || ref.sessionFile === binding.sessionFile))) return false;
   }
   return true;
+}
+
+const sessionReferenceKeys = ['paneId', 'terminalId', 'workspaceId', 'tabId', 'cwd', 'sessionId', 'sessionFile',
+  'sessionKind', 'sessionValue'];
+const sameSessionReference = (reference, binding) => exactSessionReference(reference ?? {}) &&
+  sessionReferenceKeys.every(key => reference[key] === binding[key]);
+
+async function retainedWriterParentMatches(root, reference, owner, wait) {
+  if (sameSessionReference(reference, owner)) return true;
+  if (!isId(owner.ownerResumeId)) return false;
+  const resume = await readJson(join(root, `owner-resume-${owner.coordinatorId}.json`));
+  return resume.id === owner.ownerResumeId && resume.status === 'bound' && resume.ownerId === owner.workerId &&
+    resume.waitId === wait.id && resume.captureId === wait.queuedDecision?.captureId &&
+    sameSessionReference(resume.source, reference) && sameSessionReference(resume.target, owner);
+}
+
+// Read-only eligibility for the first same-assignment replacement slice: a
+// live owner and a saved review choice which has not entered delivery.
+export async function retainedWriterCandidate(root, ownerId, state, live, readPane, readSnapshot, transfer, replacement,
+  absentOwner = false) {
+  const owner = state.workers[ownerId];
+  const wait = state.ownerWaits[ownerId];
+  const queued = wait?.queuedDecision;
+  if (owner?.paused && (!absentOwner || owner.reason !== 'Worker identity unavailable'))
+    refuse('An independent owner pause remains in effect');
+  if (!owner || owner.role !== 'owner' || owner.stopped || state.paused ||
+      !state.acceptStarts || !state.routes[owner.route] || state.routes[owner.route].paused ||
+      state.inflight[ownerId] || wait?.kind !== 'user' || wait.taskQuestion || !isId(wait.id) ||
+      wait.decisionId !== wait.id || !isId(queued?.captureId) || !isId(queued.writerId))
+    refuse('The original owner has no eligible saved review selection');
+  const writer = state.workers[queued.writerId];
+  if (!writer?.delegationId || writer.stopped || (writer.paused && writer.reason !== 'Worker identity unavailable') ||
+      writer.recipient?.id !== owner.coordinatorId ||
+      writer.recipient.sessionId !== owner.sessionId || writer.recipient.sessionFile !== owner.sessionFile ||
+      !state.routes[writer.route] || state.routes[writer.route].paused || state.inflight[writer.workerId] ||
+      state.ownerWaits[writer.workerId] ||
+      Object.values(state.notices).some(notice => notice.workerId === writer.workerId &&
+        ['sending', 'uncertain'].includes(notice.status))) refuse('Original writer scope or effects are unresolved');
+  const agent = live.agents.find(item => item.pane_id === owner.paneId);
+  if (absentOwner) {
+    if (!await absentSession(owner, live, readPane, readSnapshot)) refuse('Original owner absence is unverified');
+  } else {
+    requireDelegationParent(live, owner, true);
+    if (!isSettled(agent)) refuse('Original owner is unavailable or not settled');
+  }
+  const attempt = await readJson(spawnPath(root, writer.delegationId));
+  const grant = await readJson(grantPath(root, owner.coordinatorId));
+  const checkout = await checkoutRoot(writer.cwd);
+  if (!grant.ownerLaunch || grant.revoked || grant.id !== owner.coordinatorId || grant.ownerToken !== state.ownerToken ||
+      grant.supervisorSession !== state.supervisorSession || state.closedAssignments[grant.id] ||
+      grant.checkout !== checkout || grant.cwd !== writer.cwd || owner.cwd !== writer.cwd ||
+      attempt.id !== writer.delegationId || attempt.status !== 'dispatched' || attempt.role !== 'writer' ||
+      attempt.workerId !== writer.workerId || attempt.grantId !== grant.id || attempt.parentWorkerId !== ownerId ||
+      !await retainedWriterParentMatches(root, attempt.parent, owner, wait) || !sameSessionReference(attempt.child, writer))
+    refuse('Original assignment, checkout or writer identity changed');
+  const claimPath = writerClaimPath(root, checkout);
+  const retainedClaim = await readJson(claimPath);
+  const common = await commonDirectory(checkout);
+  const matchingTransfer = transfer && transfer.from === attempt.id && transfer.grantId === grant.id &&
+    transfer.waitId === wait.id && transfer.captureId === queued.captureId && retainedClaim.id === transfer.to;
+  if ((retainedClaim.id !== attempt.id && !matchingTransfer) || retainedClaim.grantId !== grant.id ||
+      (common !== checkout && await optionalRecord(writerClaimPath(root, common))))
+    refuse('Original checkout has a missing or competing writer claim');
+  for (const binding of Object.values(state.workers)) {
+    if (binding.workerId === writer.workerId || binding.role === 'owner' ||
+        (replacement?.id === binding.delegationId && binding.lastStartNonce === replacement.id &&
+         sameSessionReference(replacement.child, binding))) continue;
+    if (await checkoutRoot(binding.cwd) === checkout) refuse('Checkout has another worker binding');
+  }
+  const prior = await readObservation(root, writer.workerId);
+  const registration = await readJson(join(root, `worker-${writer.workerId}.json`));
+  const startupReceipt = await readJson(join(root, `spawn-receipt-${attempt.id}.json`));
+  if (!registrationMatches(registration, writer) || await realpath(registration.checkpoint) !== writer.checkpoint ||
+      !sameSession(prior.session, writer) || prior.outcome !== 'completed' || !isId(prior.stop) || prior.hold ||
+      prior.bootstrapPending || unresolvedDecisionAtStop(state.dispositions[writer.workerId], prior.stop) ||
+      startupReceipt.id !== attempt.id || startupReceipt.status !== 'sent' ||
+      !await noRelatedStartup(root, [owner, writer], replacement) ||
+      !(readPane ? await absentSession(writer, live, readPane, readSnapshot) : historicalPane(writer, live) === null))
+    refuse('Original writer settlement, start receipt or exact absence is unverified');
+  const capture = await readJson(join(root, `decision-input-${queued.captureId}.json`));
+  const observedOwner = await readObservation(root, ownerId);
+  const evidence = ownerDecisionEvidence(observedOwner, owner);
+  if (!evidence || observedOwner.hold || capture.id !== queued.captureId || capture.waitId !== wait.id ||
+      capture.workerId !== ownerId || capture.coordinatorId !== grant.id ||
+      capture.sessionId !== owner.sessionId || capture.sessionFile !== owner.sessionFile ||
+      capture.ownerToken !== queued.ownerToken || capture.evidence?.stop !== evidence.stop ||
+      capture.evidence?.leaf !== evidence.leaf || !capture.answer ||
+      selectedReviewFinding(capture.chatReply, wait.findings) !== capture.answer ||
+      await optionalRecord(join(root, `intent-${wait.id}.json`)) || await optionalRecord(join(root, `receipt-${wait.id}.json`)))
+    refuse('Saved review selection changed or its delivery may already have started');
+  return { owner, writer, grant, attempt, wait, capture, prior, retainedClaim, ownerEvidence: evidence };
+}
+
+// Discover a durable recovery target only from its exact original requester.
+// This grants no authority to open a pane or move the owner role.
+export async function retainedAbsentOwnerCandidate(root, requester, ownerId, state, live, readPane, readSnapshot) {
+  requireDelegationParent(live, requester, true);
+  const owner = state.workers[ownerId];
+  if (!owner?.delegationId || !owner.coordinatorId || owner.handoff ||
+      state.assignmentOutcomes[owner.coordinatorId] || state.retainedAssignments[owner.coordinatorId] ||
+      state.dispositions[ownerId]?.action === 'decision' ||
+      Object.values(state.notices).some(notice => (notice.workerId === ownerId || notice.recipient?.id === owner.coordinatorId) &&
+        ['sending', 'uncertain'].includes(notice.status))) refuse('Original owner authority or effects are unresolved');
+  const grant = await readJson(grantPath(root, owner.coordinatorId));
+  const launch = await readJson(spawnPath(root, owner.delegationId));
+  const receipt = await readJson(join(root, `spawn-receipt-${launch.id}.json`));
+  const registration = await readJson(join(root, `worker-${ownerId}.json`));
+  const coordinator = await readJson(join(root, `coordinator-${owner.coordinatorId}.json`));
+  if (!grant.ownerLaunch || grant.revoked || !sameSessionReference(grant.parent, requester) ||
+      launch.id !== owner.delegationId || launch.grantId !== grant.id || launch.role !== 'owner' ||
+      launch.status !== 'dispatched' || launch.workerId !== ownerId || !sameSessionReference(launch.parent, requester) ||
+      !sameSessionReference(launch.child, owner) || receipt.id !== launch.id || receipt.status !== 'sent' ||
+      !registrationMatches(registration, owner) || await realpath(registration.checkpoint) !== owner.checkpoint ||
+      coordinator.id !== grant.id || coordinator.role !== 'owner' || !registrationMatches(coordinator, owner) ||
+      Object.values(state.workers).some(binding => binding.workerId !== ownerId && binding.role === 'owner' &&
+        (binding.coordinatorId === grant.id || binding.sessionId === owner.sessionId || binding.sessionFile === owner.sessionFile)))
+    refuse('Original requester, owner or assignment journal is unverified');
+  return { ...await retainedWriterCandidate(root, ownerId, state, live, readPane, readSnapshot,
+    undefined, undefined, true), launch, requester };
+}
+
+async function ownerJournalDigest(file) {
+  if (await realpath(file) !== file) refuse('Original owner journal path changed');
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+// Persists only the permission to resume the same journal. No pane, worker,
+// claim or decision is modified until later, separately fenced transitions.
+export async function prepareRetainedOwnerResume(root, { checkout, grantId, revalidate }) {
+  if (!isId(grantId)) refuse('Exact retained owner grant is required');
+  const fence = ownerLaunchPath(root, checkout);
+  const token = randomUUID();
+  await claimOwnerLaunch(fence, token);
+  try {
+    const { owner, writer, grant, launch, wait, capture, retainedClaim, ownerEvidence, requester } = await revalidate();
+    if (grant.id !== grantId || grant.checkout !== checkout) refuse('Original owner assignment changed');
+    const path = join(root, `owner-resume-${grantId}.json`);
+    const saved = await optionalRecord(path);
+    if (saved && !isId(saved.id)) refuse('Saved owner resume identity is unavailable');
+    const next = { id: saved?.id ?? randomUUID(), status: 'prepared', checkout, grantId,
+      ownerToken: grant.ownerToken, requester, ownerLaunchId: launch.id, ownerId: owner.workerId,
+      source: launch.child, ownerSessionId: owner.sessionId, sessionFile: owner.sessionFile,
+      journalHash: await ownerJournalDigest(owner.sessionFile), ownerStop: ownerEvidence.stop, ownerLeaf: ownerEvidence.leaf,
+      writerId: writer.workerId, retainedClaim, waitId: wait.id, captureId: capture.id };
+    if (saved && !isDeepStrictEqual(saved, next)) refuse('Owner resume may already have started or its saved journal changed');
+    if (!saved) await claim(path, next);
+    return next;
+  } finally { await release(fence, token); }
+}
+
+function resumedOwnerOccupies(intent, live) {
+  const { source, target } = intent;
+  if (!Array.isArray(live.panes) || [...live.agents, ...live.panes].some(row => row.pane_id === source.paneId)) return false;
+  return [live.agents, live.panes].every(rows => {
+    const matches = rows.filter(row => row.pane_id === target.paneId ||
+      [intent.ownerSessionId, intent.sessionFile].includes(row.agent_session?.value));
+    return matches.length === 1 && sameOccupant(matches[0], target);
+  });
+}
+
+// Supervisor-only transition after native startup verified the resumed journal.
+// Keep the owner paused until its exact receivers are restored; a partial write
+// is not authority for the old or the new pane to act as owner.
+export async function bindRetainedOwnerResume(root, grantId, state, readPane, readSnapshot, stillCurrent, commit) {
+  if (!isId(grantId)) refuse('Exact retained owner grant is required');
+  const path = join(root, `owner-resume-${grantId}.json`);
+  const intent = await readJson(path);
+  const { source, target } = intent;
+  const owner = state.workers[intent.ownerId];
+  if (!isId(intent.id) || !owner || !['starting', 'bound'].includes(intent.status) || intent.grantId !== grantId ||
+      state.ownerToken !== intent.ownerToken || !stillCurrent() || state.paused || state.routes[owner.route]?.paused ||
+      owner.role !== 'owner' || owner.coordinatorId !== grantId || owner.delegationId !== intent.ownerLaunchId ||
+      owner.stopped || owner.handoff || !exactSessionReference(source ?? {}) || !exactSessionReference(target ?? {}) ||
+      source.paneId === target.paneId || source.terminalId === target.terminalId || source.tabId !== target.tabId ||
+      source.workspaceId !== target.workspaceId || target.workspaceId !== owner.route || source.cwd !== target.cwd ||
+      source.sessionId !== intent.ownerSessionId || target.sessionId !== intent.ownerSessionId ||
+      source.sessionFile !== intent.sessionFile || target.sessionFile !== intent.sessionFile)
+    refuse('Original owner resume target or supervision scope changed');
+  const rebound = owner.ownerResumeId === intent.id && sameSessionReference(target, owner);
+  if (!rebound && (!sameSessionReference(source, owner) || (owner.paused && owner.reason !== 'Worker identity unavailable')))
+    refuse('Original owner is held or no longer matches the retained role');
+  const wait = state.ownerWaits[owner.workerId];
+  const grant = await readJson(grantPath(root, grantId));
+  const observed = await readObservation(root, owner.workerId);
+  const evidence = ownerDecisionEvidence(observed, owner);
+  if (!grant.ownerLaunch || grant.revoked || grant.ownerToken !== intent.ownerToken || grant.checkout !== intent.checkout ||
+      grant.cwd !== target.cwd || !sameSessionReference(grant.parent, intent.requester) ||
+      observed.hold || evidence?.stop !== intent.ownerStop || evidence?.leaf !== intent.ownerLeaf ||
+      wait?.id !== intent.waitId || wait.queuedDecision?.captureId !== intent.captureId ||
+      wait.queuedDecision?.writerId !== intent.writerId || state.inflight[owner.workerId] ||
+      state.inflight[intent.writerId] || Object.values(state.notices).some(notice =>
+        (notice.workerId === owner.workerId || notice.recipient?.id === grantId) && ['sending', 'uncertain'].includes(notice.status)) ||
+      await ownerJournalDigest(intent.sessionFile) !== intent.journalHash ||
+      !isDeepStrictEqual(await readJson(writerClaimPath(root, intent.checkout)), intent.retainedClaim) ||
+      await optionalRecord(join(root, `intent-${intent.waitId}.json`)) || await optionalRecord(join(root, `receipt-${intent.waitId}.json`)))
+    refuse('Original owner journal, writer claim or saved selection changed');
+  const live = await readSnapshot();
+  requireDelegationParent(live, intent.requester, true);
+  if (!resumedOwnerOccupies(intent, live)) refuse('Resumed owner is not the only occupant of the original journal');
+  try { await readPane(source.paneId); refuse('Original owner pane is still present'); }
+  catch (error) { if (error.code !== 'pane_not_found') throw error; }
+  const targetView = await readPane(target.paneId);
+  if (targetView.type !== 'pane_info' || !sameOccupant(targetView.pane, target)) refuse('Resumed owner pane changed');
+  const view = await readSnapshot();
+  requireDelegationParent(view, intent.requester, true);
+  if (!stillCurrent() || !resumedOwnerOccupies(intent, view)) refuse('Resumed owner identity changed during verification');
+  if (intent.status === 'bound') {
+    if (!rebound) refuse('Committed owner rebind no longer matches');
+    return owner;
+  }
+  const registrationPath = join(root, `worker-${owner.workerId}.json`);
+  const coordinatorPath = join(root, `coordinator-${grantId}.json`);
+  const registration = await readJson(registrationPath);
+  const coordinator = await readJson(coordinatorPath);
+  for (const [record, role] of [[registration, 'worker'], [coordinator, 'coordinator']]) {
+    if (record.role !== 'owner' || (role === 'worker' ? record.workerId !== owner.workerId ||
+        await realpath(record.checkpoint) !== owner.checkpoint : record.id !== grantId) ||
+        (!registrationMatches(record, source) && !registrationMatches(record, target)))
+      refuse('Retained owner registration changed during resume');
+  }
+  if (!stillCurrent()) refuse('Supervisor changed before the owner rebind');
+  if (rebound) {
+    if (!owner.paused || owner.reason !== 'Owner session restoring' ||
+        registration.paneId !== target.paneId || coordinator.paneId !== target.paneId)
+      refuse('Existing owner rebind is held or no longer matches');
+    await atomicJson(path, { ...intent, status: 'bound' });
+    return owner;
+  }
+  await atomicJson(registrationPath, { ...registration, paneId: target.paneId });
+  await atomicJson(coordinatorPath, { ...coordinator, paneId: target.paneId });
+  const binding = { ...owner, ...target, ownerResumeId: intent.id, paused: true, reason: 'Owner session restoring' };
+  state.workers[owner.workerId] = binding;
+  await commit();
+  await atomicJson(path, { ...intent, status: 'bound' });
+  return binding;
+}
+
+export async function activateRetainedOwnerResume(root, grantId, state, live, stillCurrent, commit) {
+  const intent = await readJson(join(root, `owner-resume-${grantId}.json`));
+  const owner = state.workers[intent.ownerId];
+  const ready = await readJson(join(root, `owner-resume-ready-${intent.id}.json`));
+  const observed = owner && await readObservation(root, owner.workerId);
+  if (!owner || state.paused || state.routes[owner.route]?.paused || owner.stopped ||
+      intent.status !== 'bound' || intent.ownerToken !== state.ownerToken || intent.id !== owner.ownerResumeId ||
+      !sameSessionReference(intent.target, owner) || !resumedOwnerOccupies(intent, live) ||
+      !isDeepStrictEqual(ready, { id: intent.id, ownerId: owner.workerId, target: intent.target, leaf: intent.ownerLeaf }) ||
+      !sameSession(observed.session, owner) || observed.hold || observed.bootstrapPending ||
+      observed.stop !== intent.ownerStop || observed.session.leaf !== intent.ownerLeaf || !stillCurrent())
+    refuse('Resumed owner receivers or saved stop are not ready');
+  if (owner.paused) {
+    if (owner.reason !== 'Owner session restoring') refuse('An independent owner pause remains in effect');
+    owner.paused = false;
+    delete owner.reason;
+    await commit();
+  }
+  return owner;
+}
+
+// Journal entries retain the original pane marker. Only a committed supervisor
+// rebind permits the same journal to restore local receivers in the new pane.
+export async function resumedOwnerRegistration(root, socketPath, paneId, session, entry) {
+  const state = await readSupervisor(root);
+  const owner = Object.values(state.workers).find(binding => binding.role === 'owner' &&
+    binding.paneId === paneId && sameSession(session, binding));
+  if (!owner || !isId(owner.ownerResumeId) || !isId(owner.coordinatorId) ||
+      (entry.workerId ? entry.workerId !== owner.workerId : entry.id !== owner.coordinatorId)) return false;
+  const intent = await readJson(join(root, `owner-resume-${owner.coordinatorId}.json`));
+  if (intent.id !== owner.ownerResumeId || intent.status !== 'bound' || intent.ownerId !== owner.workerId ||
+      intent.source?.paneId !== entry.paneId || !sameSessionReference(intent.target, owner)) return false;
+  return resumedOwnerOccupies(intent, await snapshot(socketPath));
+}
+
+function replacementWriterTask(originalTask, selected) {
+  return `Resume the existing assignment in this checkout. Preserve its commits and independent review gate.\n\n` +
+    `Original assignment:\n${originalTask}\n\n` +
+    `Already authorized review selection (apply only this selection):\n${selected}`;
+}
+
+// Called inside the supervisor's serialized work, before opening a pane. The
+// existing writer claim always names either the old writer or this exact intent.
+// A crash or lost response can reconcile the transfer; it cannot start a second
+// writer or authorize sending the saved decision.
+export async function transferRetainedWriterClaim(root, { ownerId, waitId, checkout, revalidate,
+  writeClaim = atomicJson }) {
+  if (!isId(ownerId) || !isId(waitId)) refuse('Exact owner and selection are required');
+  const fence = ownerLaunchPath(root, checkout);
+  const handoff = join(root, `writer-replacement-${waitId}.json`);
+  // The supervisor queue is the live mutex; the exact wait ID lets that
+  // supervisor resume its own fence after an interrupted write.
+  await claimOwnerLaunch(fence, waitId, true);
+  try {
+    const saved = await optionalRecord(handoff);
+    if (saved && !isId(saved.to)) refuse('Writer transfer record is unverifiable');
+    const candidate = await revalidate(saved);
+    const { owner, writer, grant, attempt, wait, capture, prior, retainedClaim } = candidate;
+    if (owner.workerId !== ownerId || wait.id !== waitId || grant.checkout !== checkout)
+      refuse('Original assignment changed before transferring the claim');
+    const intent = { ownerId, waitId, checkout, grantId: grant.id, writerId: writer.workerId,
+      writerStop: prior.stop, writerSessionId: writer.sessionId, captureId: capture.id,
+      ownerToken: grant.ownerToken, ownerSession: owner.sessionId,
+      task: replacementWriterTask(attempt.task, capture.answer),
+      from: attempt.id, to: saved?.to ?? randomUUID() };
+    if (saved && !isDeepStrictEqual(saved, intent)) refuse('Writer transfer no longer matches the original selection and stop');
+    if (!saved) await claim(handoff, intent);
+    const path = writerClaimPath(root, checkout);
+    if (!isDeepStrictEqual(await readJson(path), retainedClaim)) refuse('Checkout writer claim changed before transfer');
+    if (retainedClaim.id === intent.from) await writeClaim(path, { id: intent.to, grantId: intent.grantId });
+    else if (!saved || retainedClaim.id !== intent.to) refuse('Checkout writer claim does not match the saved transfer');
+    return intent;
+  } finally { await release(fence, waitId); }
+}
+
+// Durable pre-pane ticket for the replacement launcher. An existing ticket is
+// reusable here only while it conclusively predates every pane/start effect.
+export async function prepareRetainedWriterTicket(root, candidate, intent) {
+  const { owner, writer, grant, attempt, wait, prior, capture } = candidate;
+  if (!isId(intent.to) || intent.to === attempt.id || intent.ownerId !== owner.workerId ||
+      intent.ownerSession !== owner.sessionId || intent.ownerToken !== grant.ownerToken ||
+      intent.checkout !== grant.checkout || intent.grantId !== grant.id || intent.writerId !== writer.workerId ||
+      intent.from !== attempt.id || intent.waitId !== wait.id || intent.captureId !== capture.id ||
+      intent.writerStop !== prior.stop || intent.writerSessionId !== writer.sessionId ||
+      intent.task !== replacementWriterTask(attempt.task, capture.answer) ||
+      !isDeepStrictEqual(intent, await readJson(join(root, `writer-replacement-${wait.id}.json`))) ||
+      !isDeepStrictEqual({ id: intent.to, grantId: grant.id }, await readJson(writerClaimPath(root, intent.checkout))))
+    refuse('Replacement ticket requires the exact committed writer transfer');
+  const path = spawnPath(root, intent.to);
+  const saved = await optionalRecord(path);
+  const ticket = { id: intent.to, grantId: grant.id, authority: attempt.authority, ownerToken: intent.ownerToken,
+    parent: Object.fromEntries(sessionReferenceKeys.map(key => [key, owner[key]])),
+    role: 'writer', key: attempt.key, task: intent.task, status: 'prepared',
+    at: saved?.at ?? new Date().toISOString(), recipient: writer.recipient, parentWorkerId: owner.workerId,
+    replacementWaitId: wait.id };
+  if (!saved) await claim(path, ticket);
+  else if (!isDeepStrictEqual(saved, ticket)) refuse('Replacement already has a possible pane or task effect');
+  return ticket;
+}
+
+export async function delegatedTicketAuthority(root, spawn, state, live) {
+  return spawn.replacementWaitId ? replacementWriterAuthority(root, spawn, state, live) :
+    delegationAuthority(root, spawn.authority, spawn.parent);
+}
+
+// The normal owner wait blocks delegation. This authorization is only for the
+// new writer already named by the checkout claim and the saved review choice.
+async function replacementWriterAuthority(root, spawn, state, live, phase) {
+  const waitId = spawn.replacementWaitId;
+  if (!isId(waitId) || !isId(spawn.parentWorkerId) || spawn.role !== 'writer' ||
+      !(phase === 'launch' ? ['prepared', 'creating', 'split-requested', 'starting', 'enrolling'] :
+        phase === 'finish' ? ['dispatched'] : ['enrolling', 'dispatching']).includes(spawn.status))
+    refuse('Replacement has no exact enrollment or dispatch intent');
+  if (spawn.status === 'dispatching' && (!isId(spawn.workerId) ||
+      exactEnrollment(spawn, { state, fresh: live })?.workerId !== spawn.workerId))
+    refuse('Replacement assignment requires its exact enrolled worker');
+  const intent = await readJson(join(root, `writer-replacement-${waitId}.json`));
+  const candidate = await retainedWriterCandidate(root, spawn.parentWorkerId, state, live,
+    undefined, undefined, intent, spawn);
+  const { owner, writer, grant, attempt, wait, capture, prior, retainedClaim } = candidate;
+  if (intent.to !== spawn.id || retainedClaim.id !== spawn.id || intent.ownerId !== owner.workerId ||
+      intent.ownerSession !== owner.sessionId || intent.ownerToken !== state.ownerToken || intent.waitId !== wait.id ||
+      intent.checkout !== grant.checkout || intent.grantId !== grant.id || intent.from !== attempt.id ||
+      intent.writerId !== writer.workerId || intent.writerSessionId !== writer.sessionId || intent.writerStop !== prior.stop ||
+      intent.captureId !== capture.id || intent.task !== replacementWriterTask(attempt.task, capture.answer) ||
+      spawn.task !== intent.task || spawn.key !== attempt.key || spawn.grantId !== grant.id ||
+      spawn.ownerToken !== intent.ownerToken || !sameSessionReference(spawn.parent, owner) ||
+      !isDeepStrictEqual(spawn.authority, attempt.authority) || !isDeepStrictEqual(spawn.recipient, writer.recipient))
+    refuse('Replacement enrollment changed its original claim, owner, or authorized selection');
+  return { grant, state, role: 'writer', ownerToken: state.ownerToken };
+}
+
+export async function finishRetainedWriterReplacement(root, ownerId, id, state, live, commit) {
+  const spawn = await readJson(spawnPath(root, id));
+  if (spawn.id !== id || spawn.parentWorkerId !== ownerId || !isId(spawn.replacementWaitId) || !isId(spawn.workerId))
+    refuse('Replacement receipt is not for this owner');
+  const intent = await readJson(join(root, `writer-replacement-${spawn.replacementWaitId}.json`));
+  const receipt = await readJson(join(root, `spawn-receipt-${id}.json`));
+  const bound = state.workers[spawn.workerId];
+  if (intent.to !== id || receipt.id !== id || receipt.status !== 'sent' || bound?.delegationId !== id ||
+      bound.lastStartNonce !== id || !sameSessionReference(spawn.child, bound) ||
+      !sameOccupant(live.agents.find(agent => agent.pane_id === bound.paneId), bound))
+    refuse('Replacement assignment delivery is unverified');
+  if (state.retiredWorkers[intent.writerId]?.retiredBy === id &&
+      isDeepStrictEqual(state.ownerWaits[ownerId], { kind: 'child', children: [spawn.workerId] })) return spawn.workerId;
+  await replacementWriterAuthority(root, spawn, state, live, 'finish');
+  state.retiredWorkers[intent.writerId] = { ...state.workers[intent.writerId], paused: true, retiredBy: id };
+  delete state.workers[intent.writerId];
+  state.ownerWaits[ownerId] = { kind: 'child', children: [spawn.workerId] };
+  await commit();
+  return spawn.workerId;
 }
 
 async function canArchiveNotice(root, notice, state, readPane, readSnapshot) {
@@ -1449,8 +1841,105 @@ export const delegationInstructions = 'Stay within the approved delegation scope
 
 /** One durable attempt, never resumed after a crash or a lost response. Read-only
  * readiness checks may repeat; pane creation, agent start, enrollment and task send may not. */
+function exactEnrollment(spawn, { state, fresh }) {
+  const child = spawn.child;
+  const occupant = fresh.agents.find(agent => agent.pane_id === child.paneId);
+  if (state.paused || state.routes[child.workspaceId]?.paused ||
+      !sameOccupant(occupant, child) || !isSettled(occupant))
+    refuse('Original delegate or supervision scope changed; assignment withheld');
+  const bindings = Object.values(state.workers).filter(binding =>
+    binding.paneId === child.paneId || binding.sessionId === child.sessionId || binding.sessionFile === child.sessionFile);
+  if (!bindings.length) return;
+  const [binding] = bindings;
+  if (bindings.length !== 1 || binding.paused || binding.stopped ||
+      binding.delegationId !== spawn.id || binding.lastStartNonce !== spawn.id ||
+      binding.sessionId !== child.sessionId || binding.route !== child.workspaceId || !sameOccupant(occupant, binding))
+    refuse('Original delegate has a conflicting enrollment; assignment withheld');
+  return binding;
+}
+
+async function dispatchSpawn(root, spawn, save, checkLocal, send, signal) {
+  await save('dispatching');
+  checkLocal();
+  const delivery = send(root, { type: 'assignment', id: spawn.id }, spawn.id);
+  const reconcileReceipt = !!spawn.replacementWaitId;
+  const result = reconcileReceipt ? await delivery.catch(() => undefined) : await delivery;
+  if (!reconcileReceipt && (!result.accepted || result.id !== spawn.id))
+    refuse('Assignment acceptance rejected or uncertain');
+  // Only a matching native run, not the void sendUserMessage, proves dispatch.
+  const path = join(root, `spawn-receipt-${spawn.id}.json`);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const receipt = reconcileReceipt ? await optionalRecord(path) : await readJson(path);
+    if (receipt?.status === 'sent' && receipt.id === spawn.id) return save('dispatched');
+    signal?.throwIfAborted();
+    await delay(50);
+  }
+  refuse('Assignment run was not observed');
+}
+
+function retainedEnrollmentCandidate(spawn, id, paneId, session, retainedBefore) {
+  return spawn.id === id && spawn.status === 'held' && spawn.heldBeforeDispatch === true && !spawn.workerId &&
+    Date.parse(spawn.at) < retainedBefore && ['writer', 'read-only'].includes(spawn.role) && !!spawn.child &&
+    spawn.paneRequested && spawn.parent?.paneId === paneId && sameSession(session, spawn.parent);
+}
+
+export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id, eligible, retainedBefore = Infinity,
+  readSnapshot = snapshot, send = sendAction }) {
+  const path = spawnPath(root, id);
+  const spawn = await readJson(path);
+  const { parent, child } = spawn;
+  if (!retainedEnrollmentCandidate(spawn, id, paneId, currentSession(ctx), retainedBefore)) return false;
+  const checkLocal = () => {
+    if (!eligible() || !sameSession(currentSession(ctx), parent)) refuse('Requesting Pi session changed');
+  };
+  const check = async () => {
+    checkLocal();
+    const authority = await delegationAuthority(root, spawn.authority, parent);
+    if (authority.grant.id !== spawn.grantId || authority.ownerToken !== spawn.ownerToken ||
+        (spawn.role === 'writer' && authority.role === 'read-only') || authority.recovery)
+      refuse('Original delegation authority changed');
+    if (spawn.role === 'writer') {
+      const claim = await readJson(writerClaimPath(root, authority.grant.checkout));
+      if (claim.id !== id || claim.grantId !== spawn.grantId) refuse('Original writer claim changed');
+    }
+    const fresh = await readSnapshot(socketPath);
+    requireDelegationParent(fresh, parent, true);
+    checkLocal();
+    return exactEnrollment(spawn, { state: authority.state, fresh });
+  };
+  await check();
+  const proof = await send(root, { type: 'held-enrollment-status', id }, id);
+  if (!proof.accepted || proof.id !== id) refuse('Original delegate cannot confirm uninterrupted enrollment');
+  // One recovery controller. This claim never permits replay after dispatch
+  // intent, even if the restarted requester disappears again.
+  const receiptPath = join(root, `spawn-receipt-${id}.json`);
+  await claim(join(root, `spawn-enrollment-recovery-${id}.json`), { id });
+  if (!isDeepStrictEqual(spawn, await readJson(path)) || await optionalRecord(receiptPath))
+    refuse('Original enrollment is no longer provably before dispatch');
+  const save = async status => { spawn.status = status; await atomicJson(path, spawn); };
+  try {
+    let binding = await check();
+    if (!binding) {
+      await save('enrolling');
+      checkLocal();
+      await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: 15000 }).catch(() => undefined);
+      binding = await check();
+    }
+    if (!binding) refuse('Original delegate has no confirmed enrollment');
+    spawn.workerId = binding.workerId;
+    delete spawn.failure;
+    delete spawn.heldBeforeDispatch;
+    await dispatchSpawn(root, spawn, save, checkLocal, send);
+    return true;
+  } catch (error) {
+    spawn.failure = error.message;
+    await save('held');
+    throw error;
+  }
+}
+
 export async function spawnDelegated({ root, socketPath, paneId, ctx, reference, task, role, key,
-  signal, ownerLaunch = false, retryAbandonAssignment, commandEvidence, allowed = () => true,
+  signal, replacementId, ownerLaunch = false, retryAbandonAssignment, commandEvidence, allowed = () => true,
   selectApproval = (title, choices) => ctx.ui.select(title, choices),
   transport = request, readSnapshot = snapshot, send = sendAction }) {
   if (!(ownerLaunch ? role === 'owner' : ['writer', 'read-only'].includes(role)) || !task?.trim() || Buffer.byteLength(task) > 16000 ||
@@ -1458,7 +1947,17 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   const session = currentSession(ctx);
   const live = await readSnapshot(socketPath);
   const parent = nativeBinding(live.agents.find(a => a.pane_id === paneId), session, ctx.cwd);
-  const authority = await delegationAuthority(root, reference, parent, commandEvidence);
+  const replacement = replacementId && isId(replacementId) ? await readJson(spawnPath(root, replacementId)) : undefined;
+  if (replacementId && (!replacement?.replacementWaitId || replacement.status !== 'prepared' ||
+      replacement.role !== role || replacement.task !== task || replacement.key !== key ||
+      !sameSessionReference(replacement.parent, parent) || !isDeepStrictEqual(replacement.authority, reference)))
+    refuse('Replacement ticket changed or already requested a pane');
+  const authorityForParent = replacement ? async () => {
+      const state = await readSupervisor(root);
+      if (!await ownerAlive(root, state.ownerToken)) refuse('Original supervisor is unavailable');
+      return replacementWriterAuthority(root, await readJson(spawnPath(root, replacementId)), state, await readSnapshot(socketPath), 'launch');
+    } : () => delegationAuthority(root, reference, parent, commandEvidence);
+  const authority = await authorityForParent();
   if (role === 'writer' && authority.role === 'read-only') refuse('Read-only delegates cannot create writers');
   if (authority.recovery) await requireSettledRecoveryEffects(root, authority);
   if (ownerLaunch ? !authority.grant.ownerLaunch || reference.spawnId || task !== authority.grant.scope :
@@ -1469,7 +1968,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   };
   const check = async () => {
     checkLocal();
-    const current = await delegationAuthority(root, reference, parent, commandEvidence);
+    const current = await authorityForParent();
     if (current.ownerToken !== authority.ownerToken) refuse('Supervisor changed during delegation');
     const state = current.state;
     const fresh = await readSnapshot(socketPath);
@@ -1481,9 +1980,9 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   const assignmentKey = digest(`${authority.grant.id}\n${task}`);
   const keyPath = join(root, `spawn-key-${attemptKey}.json`);
   const assignmentPath = join(root, `spawn-assignment-${assignmentKey}.json`);
-  let id = randomUUID();
-  let retry;
-  if (ownerLaunch || role === 'writer') {
+  let id = replacement?.id ?? randomUUID();
+  let retry = replacement;
+  if (!replacement && (ownerLaunch || role === 'writer')) {
     try {
       const keyed = await readJson(keyPath);
       const assigned = await readJson(assignmentPath);
@@ -1538,6 +2037,11 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     if (launchFence) {
       await claimOwnerLaunch(launchFence, id, resumingClose || confirmedRetry);
       fenceClaimed = true;
+    }
+    if (replacement && !isDeepStrictEqual(replacement, await readJson(spawnPath(root, id)))) {
+      await release(launchFence, id);
+      fenceClaimed = false;
+      refuse('Replacement ticket was already used');
     }
     if (resumingClose) {
       if (spawn.failure) {
@@ -1599,7 +2103,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
         refuse(result.message ?? 'Assignment retirement unverified');
       await save('prepared');
     }
-    if (role === 'writer' || ownerLaunch) {
+    if (!replacement && (role === 'writer' || ownerLaunch)) {
       const { state: current, fresh } = await check();
       const approvals = ownerLaunch ? [] : undefined;
       const pending = await inspectCheckout(root, authority.grant, parent, recipient, current, fresh, readPane, readLive, ownerLaunch, approvals);
@@ -1638,7 +2142,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     }
     await save('creating');
     const beforeSplit = await check();
-    if (ownerLaunch || role === 'writer') {
+    if (!replacement && (ownerLaunch || role === 'writer')) {
       await inspectCheckout(root, authority.grant, parent, recipient, beforeSplit.state, beforeSplit.fresh, readPane, readLive, false);
       if (ownerLaunch) await requireNoWriterClaim(root, authority.grant.checkout, authority.grant.cwd);
       const latest = await check();
@@ -1729,34 +2233,33 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     if (!sameOccupant(fresh.agents.find(a => a.pane_id === spawn.paneId), spawn.child)) refuse('New worker identity changed');
     await save('enrolling');
     checkLocal();
-    const joined = await send(root, { type: 'enroll', id }, id, { timeoutMs: 15000 });
-    if (!joined.accepted || joined.id !== id || !isId(joined.workerId)) refuse('New worker enrollment rejected or uncertain');
-    spawn.workerId = joined.workerId;
-    const { state } = await check();
-    const binding = state.workers[spawn.workerId];
-    if (!binding || binding.paused || !sameOccupant(agent, binding) ||
-        binding.sessionId !== spawn.child.sessionId || state.routes[binding.route]?.paused)
-      refuse('Exact owner enrollment is not active; assignment withheld');
-    await save('dispatching');
-    checkLocal();
-    const result = await send(root, { type: 'assignment', id }, id);
-    if (!result.accepted || result.id !== id) refuse('Assignment acceptance rejected or uncertain');
-    // A void sendUserMessage is not observed delivery. Only the exact matching
-    // native before_agent_start + agent_start pair makes this receipt sent.
-    let receipt;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      receipt = await readJson(join(root, `spawn-receipt-${id}.json`));
-      if (receipt.status === 'sent') break;
-      signal?.throwIfAborted();
-      await delay(50);
+    // The enrollment ACK is not the commit boundary.
+    const enrollment = async () => exactEnrollment(spawn, await check());
+    let joined;
+    try { joined = await send(root, { type: 'enroll', id }, id, { timeoutMs: 15000 }); }
+    catch { spawn.heldBeforeDispatch = true; }
+    let binding = await enrollment();
+    if (!binding && !joined) {
+      // This is a conditional operation on the original child, not a second
+      // bootstrap. Its serialized receiver refuses if enrollment is in flight
+      // or has already created a registration.
+      try { joined = await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: 15000 }); }
+      catch { /* A matching commit may still be visible. */ }
+      binding = await enrollment();
     }
-    if (receipt.status !== 'sent') refuse('Assignment run was not observed; inspect, never resend');
-    await save('dispatched');
+    if (!binding || (joined?.accepted && (joined.id !== id || joined.workerId !== binding.workerId))) {
+      if (joined) delete spawn.heldBeforeDispatch;
+      refuse('New worker enrollment rejected or uncertain');
+    }
+    delete spawn.heldBeforeDispatch;
+    spawn.workerId = binding.workerId;
+    await dispatchSpawn(root, spawn, save, checkLocal, send, signal);
     dispatched = true;
   } catch (error) {
+    if (replacement && !fenceClaimed) throw error;
     spawn.failure = error.message;
     if ((ownerLaunch && !splitRequested && !abandonRequested && !closeRequested && !authority.grant.worktreeCreated) ||
-        (role === 'writer' && !writerClaimed && !splitRequested)) {
+        (role === 'writer' && !replacement && !writerClaimed && !splitRequested)) {
       spawn.preflightFailures = [...(spawn.preflightFailures ?? []),
         { at: new Date().toISOString(), reason: error.message }];
       await save('preflight-refused');
@@ -1983,7 +2486,8 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
 }
 
 export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = process.env.HERDR_SOCKET_PATH,
-  paneId = process.env.HERDR_PANE_ID, delegationId = process.env.PI_CONTINUATION_SPAWN, registerOwner, replaceOwner } = {}) {
+  paneId = process.env.HERDR_PANE_ID, delegationId = process.env.PI_CONTINUATION_SPAWN,
+  resumeGrantId = process.env.PI_CONTINUATION_OWNER_RESUME, registerOwner, replaceOwner, restoreCoordinator } = {}) {
   async function adoptRetainedAssignment(action, ctx, prior) {
     if (!isId(action.id) || action.workerId !== prior.workerId) return { accepted: false };
     const ticket = await readJson(spawnPath(root, action.id));
@@ -2218,14 +2722,190 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
       selectApproval: (title, choices) => worker.selectManagement(ctx, title, choices) });
     ctx.ui.notify(`Coordinating owner started in ${result.paneId}. Continue this assignment in that pane.`, 'info');
   }
+  async function recoverWriter(ctx) {
+    if (!worker.registered || ctx.mode !== 'tui' || !socketPath || !paneId || !ctx.isIdle()) return false;
+    const ref = reference(ctx);
+    if (!ref?.spawnId) return false;
+    const state = await readSupervisor(root);
+    const session = currentSession(ctx);
+    const owner = Object.values(state.workers).find(binding => binding.role === 'owner' &&
+      binding.delegationId === ref.spawnId && binding.paneId === paneId && sameSession(session, binding));
+    const wait = owner && state.ownerWaits[owner.workerId];
+    if (!wait?.queuedDecision) return false;
+    await worker.flushObservations();
+    const evidence = worker.launchEvidence(ctx);
+    if (evidence) await worker.finishDecisionCommand(ctx, evidence);
+    const version = generation;
+    const eligible = () => generation === version && ctx.isIdle() && !worker.promptBlocked && !worker.hold &&
+      sameSession(currentSession(ctx), owner);
+    if (!eligible()) refuse('The original owner has an independent hold; writer replacement did not start');
+    const request = { ownerId: owner.workerId, ownerToken: state.ownerToken, paneId,
+      sessionId: session.id, sessionFile: session.file };
+    const prepared = await sendAction(root, { ...request, type: 'prepare-writer-replacement', waitId: wait.id },
+      'supervisor', { timeoutMs: 15000 });
+    if (!prepared.accepted || !isId(prepared.id)) refuse(prepared.message ?? 'Writer replacement could not be verified');
+    const ticket = await readJson(spawnPath(root, prepared.id));
+    await spawnDelegated({ root, socketPath, paneId, ctx, reference: ref, task: ticket.task, role: 'writer',
+      key: ticket.key, replacementId: ticket.id, allowed: eligible });
+    const result = await sendAction(root, { ...request, type: 'finish-writer-replacement', id: ticket.id },
+      'supervisor', { timeoutMs: 15000 }).catch(async error => {
+      const current = await readSupervisor(root);
+      const old = current.retiredWorkers[wait.queuedDecision.writerId];
+      const next = current.ownerWaits[owner.workerId];
+      if (current.ownerToken !== state.ownerToken || old?.retiredBy !== ticket.id || next?.kind !== 'child' ||
+          next.children.length !== 1 || current.workers[next.children[0]]?.delegationId !== ticket.id) throw error;
+      return { accepted: true };
+    });
+    if (!result.accepted) refuse(result.message ?? 'Replacement started; its original review wait remains fenced');
+    ctx.ui.notify('Original assignment resumed in a replacement writer with the saved review selection.', 'info');
+    return true;
+  }
+  async function recoverAbsentOwner(ctx) {
+    if (worker.registered || ctx.mode !== 'tui' || !socketPath || !paneId || !ctx.isIdle()) return false;
+    const state = await optionalRecord(join(root, 'supervisor.json'));
+    if (!state?.ownerToken || !Object.values(state.ownerWaits ?? {}).some(wait => wait.queuedDecision)) return false;
+    const live = await snapshot(socketPath);
+    const session = currentSession(ctx);
+    const requester = nativeBinding(live.agents.find(agent => agent.pane_id === paneId), session, ctx.cwd);
+    const candidates = [];
+    for (const owner of Object.values(state.workers)) {
+      if (owner.role !== 'owner' || !isId(owner.coordinatorId) || !state.ownerWaits[owner.workerId]?.queuedDecision ||
+          historicalPane(owner, live) !== null) continue;
+      const grant = await readJson(grantPath(root, owner.coordinatorId));
+      if (grant.ownerLaunch && !grant.revoked && sameSessionReference(grant.parent, requester)) candidates.push({ owner, grant });
+    }
+    if (!candidates.length) return false;
+    let candidate = candidates[0];
+    if (candidates.length > 1) {
+      const labels = candidates.map(({ owner, grant }, index) =>
+        `${index + 1}. ${owner.displayLabel ?? 'Saved assignment'} · ${basename(grant.checkout)}`);
+      const choice = await ctx.ui.select('Recover which saved assignment?', [...labels, 'Cancel']);
+      candidate = candidates[labels.indexOf(choice)];
+      if (!candidate) return true;
+    }
+    const { owner, grant } = candidate;
+    if (owner.workspaceId !== requester.workspaceId || owner.tabId !== requester.tabId)
+      refuse('Original owner tab is unavailable from this requester; no replacement pane was opened');
+    const version = generation;
+    const check = async () => {
+      if (generation !== version || !sameSession(currentSession(ctx), requester) || worker.promptBlocked || worker.hold)
+        refuse('Original requester changed during owner resume');
+      const current = await readSupervisor(root);
+      if (current.ownerToken !== state.ownerToken || current.paused || current.routes[owner.route]?.paused)
+        refuse('Original supervision scope changed during owner resume');
+      requireDelegationParent(await snapshot(socketPath), requester, true);
+    };
+    const path = join(root, `owner-resume-${grant.id}.json`);
+    const supervisorAction = async (type, options = {}, reconcile) => {
+      const result = await sendAction(root, { type, requester, ownerToken: state.ownerToken, ownerId: owner.workerId,
+        grantId: grant.id, ...options }, 'supervisor', { timeoutMs: 20000 }).catch(async error => {
+        const proven = await reconcile?.().catch(() => undefined);
+        if (proven) return proven;
+        refuse(`${type === 'prepare-owner-resume' ? 'Owner resume preparation' : 'Resumed owner binding'} is unconfirmed; no request was resent (${error.code ?? 'transport error'})`);
+      });
+      if (!result.accepted) refuse(result.message ?? 'Original owner recovery could not be verified');
+      return result;
+    };
+    await check();
+    const prepared = await supervisorAction('prepare-owner-resume', {}, async () => {
+      const saved = await readJson(path);
+      await check();
+      if (saved.status === 'prepared' && isId(saved.id) && saved.ownerToken === state.ownerToken &&
+          saved.grantId === grant.id && saved.ownerId === owner.workerId &&
+          saved.waitId === state.ownerWaits[owner.workerId]?.id && isDeepStrictEqual(saved.requester, requester))
+        return { accepted: true, id: saved.id };
+    });
+    const intent = await readJson(path);
+    if (intent.id !== prepared.id || intent.status !== 'prepared') refuse('Original owner already has a possible pane effect');
+    const fence = ownerLaunchPath(root, grant.checkout);
+    await claimOwnerLaunch(fence, intent.id);
+    let paneRequested = false;
+    let activated = false;
+    try {
+      await check();
+      if (!isDeepStrictEqual(intent, await readJson(path)) || await ownerJournalDigest(intent.sessionFile) !== intent.journalHash)
+        refuse('Original owner ticket or journal changed before pane creation');
+      await atomicJson(path, { ...intent, status: 'split-requested' });
+      paneRequested = true;
+      const created = await request(socketPath, 'pane.split', { target_pane_id: paneId, direction: 'right', cwd: grant.cwd,
+        focus: false, env: { PI_CONTINUATION_OWNER_RESUME: grant.id, PI_CONTINUATION_ROOT: root } });
+      const pane = created.pane;
+      if (created.type !== 'pane_info' || !pane?.pane_id || !pane.terminal_id || pane.pane_id === paneId ||
+          pane.workspace_id !== owner.workspaceId || pane.tab_id !== owner.tabId ||
+          live.agents.some(agent => agent.pane_id === pane.pane_id)) refuse('Resumed owner pane identity is uncertain');
+      const starting = { ...intent, status: 'starting', targetPane: pane.pane_id, targetTerminal: pane.terminal_id };
+      await atomicJson(path, starting);
+      if (process.platform !== 'win32') {
+        const deadline = performance.now() + 10000;
+        while (true) {
+          const info = (await request(socketPath, 'pane.process_info', { pane_id: pane.pane_id })).process_info;
+          if (info?.shell_pid > 0 && info.foreground_process_group_id === info.shell_pid &&
+              info.foreground_processes?.length === 1 && info.foreground_processes[0].pid === info.shell_pid) break;
+          if (performance.now() >= deadline) refuse('Resumed owner shell did not become ready');
+          await delay(150);
+        }
+      }
+      await check();
+      const target = await request(socketPath, 'pane.get', { pane_id: pane.pane_id });
+      if (target.type !== 'pane_info' || target.pane?.terminal_id !== pane.terminal_id || target.pane.agent_session ||
+          await ownerJournalDigest(intent.sessionFile) !== intent.journalHash) refuse('Resumed owner pane or journal changed');
+      const name = `pc-${BigInt(`0x${intent.id.replaceAll('-', '')}`).toString(36)}`;
+      const started = await request(socketPath, 'agent.start', { name, kind: 'pi', pane_id: pane.pane_id,
+        args: ['--session', intent.sessionFile], timeout_ms: 30000 }, { timeoutMs: 35000 });
+      if (started.type !== 'agent_started') refuse('Original owner native startup is unconfirmed');
+      let agent = started.agent;
+      const deadline = performance.now() + 30000;
+      while (true) {
+        if (agent?.name !== name || agent?.pane_id !== pane.pane_id || agent.terminal_id !== pane.terminal_id)
+          refuse('Resumed owner terminal changed');
+        if (isSettled(agent) && agent.interactive_ready === true) break;
+        if (agent.launch_pending !== true || performance.now() >= deadline) refuse('Resumed owner did not become interactive');
+        await check();
+        const status = await request(socketPath, 'agent.get', { target: pane.pane_id });
+        if (status.type !== 'agent_info') refuse('Resumed owner observation is unavailable');
+        agent = status.agent;
+        await delay(150);
+      }
+      const binding = nativeBinding(agent, { id: intent.ownerSessionId, file: intent.sessionFile }, grant.cwd);
+      await check();
+      await atomicJson(path, { ...starting, target: binding });
+      const proveBinding = async active => {
+        await check();
+        const committed = await readJson(path);
+        const current = await readSupervisor(root);
+        const rebound = current.workers[owner.workerId];
+        if (current.ownerToken === state.ownerToken && committed.id === intent.id && committed.status === 'bound' &&
+            isDeepStrictEqual(committed.target, binding) && rebound?.ownerResumeId === intent.id &&
+            sameSessionReference(binding, rebound) && (active ? !rebound.paused :
+              rebound.paused && rebound.reason === 'Owner session restoring') &&
+            resumedOwnerOccupies(committed, await snapshot(socketPath))) return { accepted: true, id: intent.id };
+      };
+      await supervisorAction('bind-owner-resume', { id: intent.id }, () => proveBinding(false));
+      const readiness = await sendAction(root, { type: 'restore-owner-receivers', id: intent.id }, intent.id,
+        { timeoutMs: 10000 }).catch(async () => {
+        const ready = await optionalRecord(join(root, `owner-resume-ready-${intent.id}.json`));
+        if (isDeepStrictEqual(ready, { id: intent.id, ownerId: owner.workerId, target: binding, leaf: intent.ownerLeaf }) &&
+            await proveBinding(false)) return { accepted: true, id: intent.id };
+        return { accepted: false };
+      });
+      if (!readiness.accepted || readiness.id !== intent.id) refuse(readiness.message ?? 'Original owner receiver readiness is unconfirmed; no request was resent');
+      await supervisorAction('activate-owner-resume', { id: intent.id }, () => proveBinding(true));
+      activated = true;
+    } finally { if (!paneRequested || activated) await release(fence, intent.id); }
+    const result = await sendAction(root, { type: 'recover-owner-writer', id: intent.id }, intent.id, { timeoutMs: 65000 });
+    if (!result.accepted) refuse(result.message ?? 'Original owner resumed, but writer recovery remains held');
+    ctx.ui.notify('Original owner session restored and its saved review selection delivered to a replacement writer.', 'info');
+    return true;
+  }
   let launching = false;
   pi.registerCommand('start-implementation', {
     description: 'Launch a supervised coordinating owner from the agreed chat plan or explicit scope',
     handler: async (argument, ctx) => {
       if (launching) refuse('An implementation start is already in progress');
       launching = true;
-      try { await launch(argument, ctx); }
-      finally { launching = false; }
+      try {
+        if (argument?.trim() || (!await recoverWriter(ctx) && !await recoverAbsentOwner(ctx))) await launch(argument, ctx);
+      } finally { launching = false; }
     },
   });
   async function recoverReviewers(ctx, preview = false) {
@@ -2390,6 +3070,74 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     if (ctx.mode === 'tui' && paneId && socketPath) stopInput = ctx.ui.onTerminalInput?.(data => {
       if (!worker.confirming || data === '\u001b') generation++;
     });
+    if (ctx.mode === 'tui' && paneId && socketPath && process.env.HERDR_ENV === '1') {
+      const version = generation;
+      const retainedBefore = Date.now();
+      const eligible = () => generation === version && ctx.isIdle() && !worker.promptBlocked && !worker.hold;
+      const recover = async () => {
+        const files = await readdir(root).catch(error => { if (error.code !== 'ENOENT') throw error; return []; });
+        for (const file of files) {
+          const id = file.slice(6, -5);
+          if (!eligible() || file !== `spawn-${id}.json` || !isId(id)) continue;
+          try {
+            const attempt = await readJson(spawnPath(root, id));
+            if (!retainedEnrollmentCandidate(attempt, id, paneId, currentSession(ctx), retainedBefore)) continue;
+            // Pi can finish session_start before Herdr advertises this resumed
+            // journal. Wait for readiness evidence, not for an effect to retry.
+            const deadline = performance.now() + 5000;
+            while (eligible()) {
+              const live = await snapshot(socketPath);
+              const requester = live.agents.find(agent => agent.pane_id === paneId);
+              if (sameOccupant(requester, attempt.parent) && isSettled(requester) && requester.interactive_ready) break;
+              if (performance.now() >= deadline) refuse('Original requester readiness was not confirmed');
+              await delay(150);
+            }
+            if (await recoverHeldEnrollment({ root, socketPath, paneId, ctx, id, eligible, retainedBefore }))
+              ctx.ui.notify('Original delegate enrolled; its assignment started in the same pane.', 'info');
+          } catch (error) {
+            if (error.code !== 'EEXIST') ctx.ui.notify(`Original delegate remains held: ${error.message}`, 'warning');
+          }
+        }
+      };
+      // Do not run effects inside the native restore lifecycle. The restored
+      // session and its ordinary input guards must be live first.
+      setTimeout(() => { void recover().catch(() => {}); }, 100).unref?.();
+    }
+    if (isId(resumeGrantId) && event.reason === 'startup' && ctx.mode === 'tui' && paneId && socketPath) {
+      const path = join(root, `owner-resume-${resumeGrantId}.json`);
+      const intent = await readJson(path);
+      const session = currentSession(ctx);
+      if (intent.status !== 'starting' || intent.targetPane !== paneId || session.id !== intent.ownerSessionId ||
+          session.file !== intent.sessionFile || session.leaf !== intent.ownerLeaf)
+        refuse('Original saved owner journal does not match the resume ticket');
+      const version = generation;
+      let busy = false;
+      closeBootstrap = await listenJson(root, intent.id, async action => {
+        if (busy || action.id !== intent.id || generation !== version || !ctx.isIdle() || worker.promptBlocked ||
+            !isDeepStrictEqual(currentSession(ctx), session)) return { accepted: false };
+        busy = true;
+        try {
+          const bound = await readJson(path);
+          if (bound.id !== intent.id || bound.status !== 'bound' || bound.target?.paneId !== paneId ||
+              bound.target.terminalId !== intent.targetTerminal) return { accepted: false };
+          if (action.type === 'restore-owner-receivers') {
+            const marker = join(root, `owner-resume-ready-${intent.id}.json`);
+            const ready = { id: intent.id, ownerId: intent.ownerId, target: bound.target, leaf: intent.ownerLeaf };
+            if (!await optionalRecord(marker)) {
+              if (!await worker.restoreRegistration(ctx) || !await restoreCoordinator?.(ctx) ||
+                  generation !== version || worker.hold || worker.promptBlocked ||
+                  !isDeepStrictEqual(currentSession(ctx), session)) refuse('Original owner receiver remains held');
+              await claim(marker, ready);
+            }
+            return { accepted: isDeepStrictEqual(await readJson(marker), ready), id: intent.id };
+          }
+          if (action.type === 'recover-owner-writer' && await recoverWriter(ctx)) return { accepted: true, id: intent.id };
+          return { accepted: false };
+        } catch (error) { return { accepted: false, message: error.message }; }
+        finally { busy = false; }
+      }, () => {});
+      return;
+    }
     if (!isId(delegationId) || event.reason !== 'startup' || ctx.mode !== 'tui' || !paneId || !socketPath) return;
     const bootstrapVersion = generation;
     const spawn = await readJson(spawnPath(root, delegationId));
@@ -2406,9 +3154,15 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
           refuse('Delegated startup interrupted; inspect instead of enrolling or delivering a task');
         if (ticket.paneId !== paneId || ticket.terminalId !== spawn.terminalId ||
             (ticket.child && !sameSession(currentSession(ctx), ticket.child))) refuse('Delegated child identity changed');
+        if (action.type === 'held-enrollment-status' && ticket.status === 'held' && ticket.heldBeforeDispatch && ctx.isIdle())
+          return { accepted: true, id: delegationId };
         if (action.type === 'hello' && ticket.status === 'starting')
           return { accepted: true, id: delegationId, session: currentSession(ctx) };
-        if (action.type === 'enroll' && ticket.status === 'enrolling') {
+        if (['enroll', 'enroll-if-unstarted'].includes(action.type) && ticket.status === 'enrolling') {
+          if (worker.registered) return { accepted: false };
+          if (action.type === 'enroll-if-unstarted' && ctx.sessionManager.getEntries().some(entry =>
+            entry.type === 'message' || ['pi-continuation-worker', 'pi-continuation-coordinator'].includes(entry.customType)))
+            return { accepted: false };
           if (ticket.role === 'owner') {
             const grant = await readJson(grantPath(root, ticket.grantId));
             if (!grant.ownerLaunch || ticket.authority?.spawnId || !registerOwner)
@@ -2423,7 +3177,9 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
             await registerOwner(ctx, grant.id);
           }
           await worker.enrollDelegated(ctx, ticket, () => generation === bootstrapVersion);
-          const { state, ownerToken } = await delegationAuthority(root, ticket.authority, ticket.parent);
+          const { state, ownerToken } = await delegatedTicketAuthority(root, ticket,
+            ticket.replacementWaitId ? await readSupervisor(root) : undefined,
+            ticket.replacementWaitId ? await snapshot(socketPath) : undefined);
           if (ownerToken !== ticket.ownerToken) refuse('Delegated enrollment supervisor changed');
           const binding = Object.values(state.workers).find(w => w.sessionId === ticket.child.sessionId);
           if (!binding || binding.lastStartNonce !== ticket.id || binding.paused) refuse('Delegated worker did not join');
@@ -2433,7 +3189,8 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
         }
         if (action.type === 'assignment' && ticket.status === 'dispatching') {
           const fresh = await snapshot(socketPath);
-          const authority = await delegationAuthority(root, ticket.authority, ticket.parent);
+          const authority = await delegatedTicketAuthority(root, ticket,
+            ticket.replacementWaitId ? await readSupervisor(root) : undefined, fresh);
           const { grant, state, role, ownerToken, recovery } = authority;
           if (ownerToken !== ticket.ownerToken || (ticket.role === 'writer' && role === 'read-only'))
             refuse('Assignment delegation authority changed');

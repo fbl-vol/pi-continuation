@@ -8,14 +8,15 @@ import { bindManagement } from './management.mjs';
 export function bindContinuation(pi, options = {}) {
   // Only native one-shot delegated/supervisor startup selects an explicit
   // private state root; installation alone still enrolls nothing.
-  options = { ...((process.env.PI_CONTINUATION_SPAWN || process.env.PI_CONTINUATION_SUPERVISOR_START) &&
+  options = { ...((process.env.PI_CONTINUATION_SPAWN || process.env.PI_CONTINUATION_SUPERVISOR_START ||
+    process.env.PI_CONTINUATION_OWNER_RESUME) &&
     process.env.PI_CONTINUATION_ROOT ?
     { root: process.env.PI_CONTINUATION_ROOT } : {}), ...options };
   const worker = bindObservation(pi, { ...options, launchGuard: () => true, reviewCurrentReports: true });
   const supervisor = bindSupervisor(pi, { ...options, allowExperimentalActivation: true });
   const coordinator = bindCoordinator(pi, { ...options, confirmOwner: worker.confirmDelegation, decisionUI: worker });
   const delegation = bindDelegation(pi, worker, { ...options, registerOwner: coordinator.registerOwner,
-    replaceOwner: coordinator.replaceOwner });
+    replaceOwner: coordinator.replaceOwner, restoreCoordinator: coordinator.restoreRegistration });
   bindManagement(pi, worker, supervisor, coordinator, { ...options, delegation });
   return Object.assign(worker, { delegation, supervisor });
 }

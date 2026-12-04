@@ -4,7 +4,8 @@ import { Type } from 'typebox';
 import { access, lstat, mkdir, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicJson, atomicText, claim, defaultRoot, ensureRoot, readJson } from './store.mjs';
-import { checkoutRoot, delegatedStart, delegationAuthority, requireDelegationParent, spawnPath } from './delegation.mjs';
+import { checkoutRoot, delegatedStart, delegatedTicketAuthority, requireDelegationParent,
+  resumedOwnerRegistration, spawnPath } from './delegation.mjs';
 import { sameOccupant, isSettled, snapshot } from './herdr.mjs';
 import { ownerAlive, sendAction } from './ipc.mjs';
 import { managedCheckpointPath, managedCheckpointText } from './checkpoint.mjs';
@@ -283,7 +284,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     if (event.isError && preparing) { preparing.interrupted = true; stopVersion++; }
   });
 
-  pi.on('session_start', async (_event, ctx) => {
+  const restoreRegistration = async ctx => {
     startEpoch++;
     clearPendingStart();
     const restoringFromShutdown = shutdownVersion === stopVersion;
@@ -304,7 +305,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     const entries = ctx.sessionManager.getBranch().filter(e => e.type === 'custom' &&
       e.customType === 'pi-continuation-worker');
     const binding = entries.at(-1)?.data;
-    if (!binding || binding.sessionId !== session.id || binding.paneId !== paneId) return;
+    if (!binding || binding.sessionId !== session.id || (binding.paneId !== paneId &&
+        !await resumedOwnerRegistration(root, socketPath, paneId, session, binding).catch(() => false))) return;
     if (!await launchGuard()) {
       ctx.ui.notify('Continuation worker disabled: start Pi with -e <extension file> as its first option', 'error');
       return;
@@ -349,6 +351,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
               reportHash: recovered.reportHash }, 'supervisor');
           } catch (error) { report('request checkpoint reassessment', error, ctx); }
         }
+        return !hold && !promptsFor(ctx).blocked;
       }
     } catch (error) {
       worker = undefined;
@@ -356,7 +359,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       stopTerminalInput = undefined;
       report('restore registration', error, ctx);
     }
-  });
+    return false;
+  };
+  pi.on('session_start', (_event, ctx) => restoreRegistration(ctx));
 
   const clearPendingStart = () => {
     if (!pendingStart) return;
@@ -932,6 +937,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   // Prose-only approval requests have no host signal; the pinned reply is
   // supervisor review evidence, never permission by itself.
   return {
+    restoreRegistration,
     get registered() { return !!worker; }, get hold() { return hold; },
     get interactionVersion() { return stopVersion; },
     flushObservations() { return pendingWrite; },
@@ -1072,8 +1078,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       const live = await snapshot(socketPath);
       if (!(ticket.automatic && ticket.role === 'owner')) requireDelegationParent(live, ticket.parent);
       const savedTicket = await readJson(spawnPath(root, ticket.id));
+      if (ticket.replacementWaitId && !isDeepStrictEqual(ticket, savedTicket))
+        throw new Error('Replacement ticket changed before dispatch');
       const state = ticket.replacesWorker ? await readSupervisor(root) :
-        (await delegationAuthority(root, ticket.authority, ticket.parent)).state;
+        (await delegatedTicketAuthority(root, ticket, ticket.replacementWaitId ? await readSupervisor(root) : undefined, live)).state;
       const binding = state.workers[record.workerId];
       const agent = live.agents.find(a => a.pane_id === paneId);
       if (savedTicket.status !== 'dispatching' || state.ownerToken !== ticket.ownerToken ||
