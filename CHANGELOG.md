@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.19] - 2026-12-04
+
+- `/start-implementation` can offer to retire the exact historical startup when the original Herdr terminal is gone and the current supervisor confirms it is healthy, even if an earlier Herdr disconnect is still recorded. The old attempt is not retried. Active pauses and other faults still block, with a more specific explanation.
+- Fix enrollment on Pi 1.8 when the new session's journal directory does not yet exist. Pi still creates the journal when the first real task starts.
+
 ## [0.7.18] - 2026-12-03
 
 - Type `unpause <worker label or ID>` in the supervisor chat to unpause that worker without a second confirmation. A supervised pane now offers **Stop supervision for this session** directly in `/continuation`. Unpause does not return a stopped worker or clear separate holds.
