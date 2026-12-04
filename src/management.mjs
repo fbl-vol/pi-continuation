@@ -176,6 +176,9 @@ function details(view, row, reviewerRecoveryReason) {
     ...(reviewerRecoveryReason ? [`Reviewer recovery unavailable: ${reviewerRecoveryReason}`] : []),
     `Global pause: ${view.state.paused}; workspace pause: ${view.state.routes[binding.route]?.paused}; worker pause: ${binding.paused}`,
     `Hold: ${observation?.hold === true ? observation.holdReason ?? 'held' : observation ? 'none reported' : 'unknown'}`,
+    ...(observation?.hold && observation.holdPrompt ? [
+      `Prompt observed: ${observation.holdPrompt.source}${observation.holdPrompt.kind ? ` / ${observation.holdPrompt.kind}` : ''}`,
+    ] : []),
     ...(observation?.hold && observation.holdError ? [
       observation.holdError.kind === 'run' ? 'Cause: a Pi turn ended in error; later success does not clear this hold.' :
         'Cause: the continuation checkpoint could not be updated.',

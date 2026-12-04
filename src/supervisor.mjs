@@ -23,7 +23,7 @@ import { displayName } from './status.mjs';
 import { checkWorkerHandoff, withWorkerHandoff } from './ownership.mjs';
 import { readWorkerRegistration, pinnedCheckpoint, workerCandidate, workerStartCandidate,
   coordinatorCandidate, requireReplaceableWorker } from './bindings.mjs';
-import { checkpointHash, planDisposition, recordDisposition, addNotice, prepareResume, confirmResume,
+import { checkpointHash, isReportNotice, planDisposition, recordDisposition, addNotice, prepareResume, confirmResume,
   resolveResume, setScopePaused, returnStoppedWorker, recoverUncertain, recordUnresolvedAttention, unresolvedDecisionAtStop,
   recipientFor, pauseWorker, pauseUncertainResume } from './policy.mjs';
 
@@ -236,10 +236,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     }
     return result;
   };
-  const staleCompletion = async notice => {
+  const staleReportNotice = async notice => {
     notice.status = 'stale';
     const disposition = state.dispositions[notice.workerId];
-    if (disposition?.stop === notice.stop && disposition.action === 'completion' &&
+    if (disposition?.stop === notice.stop && disposition.action === notice.kind &&
         state.handled[notice.workerId] === notice.stop && state.resumed[notice.workerId] !== notice.stop)
       delete state.handled[notice.workerId];
     await commit();
@@ -258,7 +258,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   const settleReportMail = async () => {
     let changed = false;
     for (const notice of Object.values(state.notices)) {
-      if (notice.status !== 'sending' || notice.kind !== 'completion' || !notice.recipient) continue;
+      if (notice.status !== 'sending' || !isReportNotice(notice.kind) || !notice.recipient) continue;
       let receipt;
       try { receipt = await readJson(join(root, `receipt-${notice.id}.json`)); }
       catch (error) {
@@ -284,7 +284,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     if (!active() || !allowExperimentalActivation || !subscriptionLive || !lastSnapshot) return;
     if (await settleReportMail()) await commit();
     for (const notice of Object.values(state.notices ?? {})) {
-      if (reportRecipient && (notice.kind !== 'completion' || notice.recipient?.id !== reportRecipient)) continue;
+      if (reportRecipient && (!isReportNotice(notice.kind) || notice.recipient?.id !== reportRecipient)) continue;
       // Historical abandonment retains unknown pending outcomes for inspection,
       // but a later route coordinator must never replay a retired sender's notice.
       if (notice.status !== 'pending' || !state.workers[notice.workerId]) continue;
@@ -293,7 +293,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       if (!route || !recipient ||
           (notice.recipient && state.workers[notice.workerId]?.recipient?.id !== recipient.id)) continue;
       const owner = noticeOwner(notice);
-      const reportMail = notice.kind === 'completion' && owner && !owner[1].stopped;
+      const reportMail = isReportNotice(notice.kind) && owner && !owner[1].stopped;
+      if (notice.kind === 'handoff' && !reportMail) continue;
       if (!reportMail && (state.paused || route.paused ||
           (owner && ['user', 'released'].includes(state.ownerWaits[owner[0]]?.kind)))) continue;
       const agent = lastSnapshot.agents.find(a => a.pane_id === recipient.paneId);
@@ -302,7 +303,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         continue;
       }
       if (!reportMail && !isSettled(agent)) continue;
-      if (notice.kind === 'completion') {
+      if (isReportNotice(notice.kind)) {
         try {
           const latest = await readObservation(root, notice.workerId);
           const worker = state.workers[notice.workerId];
@@ -312,7 +313,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
               latest.session.id !== worker?.sessionId || latest.session.file !== worker?.sessionFile ||
               !sameOccupant(liveWorker, worker) || !isSettled(liveWorker) ||
               checkpointHash(report) !== notice.reportHash) {
-            await staleCompletion(notice); continue;
+            await staleReportNotice(notice); continue;
           }
         } catch (error) {
           if (error.code !== 'ENOENT') report('check completion freshness', error, diagnosticContext);
@@ -326,7 +327,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         const receipt = await withWorkerHandoff(root, notice.workerId, state.workers[notice.workerId],
           { effect: true }, () => sendAction(root, { ...notice, ownerToken: state.ownerToken }, recipient.id));
         if (receipt.accepted === false && receipt.stale === true && receipt.id === notice.id) {
-          if (notice.kind === 'completion') await staleCompletion(notice);
+          if (isReportNotice(notice.kind)) await staleReportNotice(notice);
           else { notice.status = 'stale'; await commit(); }
           continue;
         }
@@ -413,6 +414,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         const path = await checkpointPath(id);
         const reportText = await readFile(path, 'utf8');
         evidence.push({ id, outcome: stop.outcome, stop: stop.stop, hold: stop.hold,
+          holdReason: stop.holdReason, holdPrompt: stop.holdPrompt,
           coordinatorBound: !!recipientFor(state, id),
           checkpointPath: path, reportHash: checkpointHash(reportText),
           finalReply: stop.finalReply, statusEvidence: stop.statusEvidence,
@@ -1231,7 +1233,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           catch { observed = { outcome: 'unknown' }; }
           workers[workerId] = { route: binding.route, paneId: binding.paneId,
             paused: binding.paused, reason: binding.reason, failure: binding.failure,
-            outcome: observed.outcome, stop: observed.stop, ownerWait: state.ownerWaits[workerId],
+            outcome: observed.outcome, stop: observed.stop, holdPrompt: observed.holdPrompt, ownerWait: state.ownerWaits[workerId],
             handled: state.handled[workerId], nudges: state.budgets[workerId]?.count ?? 0,
             repair: state.repair[workerId], inflight: state.inflight[workerId],
             next: binding.paused ? 'inspect and explicitly activate' :
@@ -1354,10 +1356,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
 
   pi.registerTool({
     name: 'continuation_disposition', label: 'Continuation disposition',
-    description: 'Disposition an exact stop. Resume/completion cite pinned checkpoint evidence; a blocker, decision or pause may cite the worker final reply or labeled Herdr blocked status evidence. Completion also requires reportHash and whole-backlog interpretation. Never grants approval or lifts pauses.',
+    description: 'Disposition an exact stop. Resume, completion and handoff cite pinned checkpoint evidence. Completion and handoff require reportHash. Use completion only for the whole backlog; use handoff for a settled, unheld result awaiting owner review or coordination, without pausing the worker. Use blocker only when the worker cannot proceed, not for a separate rollout caveat. Blocker, decision or pause may cite final reply or labeled Herdr blocked status evidence. Never grants approval or lifts pauses.',
     parameters: Type.Object({ workerId: Type.String(), stop: Type.String(),
       action: Type.Union([Type.Literal('resume'), Type.Literal('acknowledge'), Type.Literal('pause'), Type.Literal('notify')]),
-      kind: Type.Optional(Type.Union([Type.Literal('completion'), Type.Literal('blocker'), Type.Literal('decision')])),
+      kind: Type.Optional(Type.Union([Type.Literal('completion'), Type.Literal('handoff'), Type.Literal('blocker'), Type.Literal('decision')])),
       evidence: Type.String(), reportHash: Type.Optional(Type.String()) }),
     async execute(_toolCallId, args, _signal, _update, ctx) {
       diagnosticContext = ctx;
@@ -1406,10 +1408,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         }
         if (!observation || observation.stop !== args.stop)
           return 'Stale report or stop ID; use current attention, not this old request. No action accepted.';
-        if (args.action === 'notify' && args.kind === 'completion') {
+        if (args.action === 'notify' && isReportNotice(args.kind)) {
           if (observation.hold || observation.outcome === 'approval') return heldReport;
           if (observation.outcome !== 'completed')
-            return 'Report is not a successfully completed eligible turn; completion notice not accepted.';
+            return 'Report is not a successfully completed eligible turn; report notice not accepted.';
         }
         if (args.action === 'resume' && state.resumed[args.workerId] === args.stop)
           return 'Continuation already delivered for this stop; do not resend it.';

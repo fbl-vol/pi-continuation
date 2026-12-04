@@ -3,10 +3,11 @@ import { createHash } from 'node:crypto';
 // Deterministic policy and transitions only: no Pi, transport, storage or clocks.
 // The workflow owns when a transition is persisted relative to an external effect.
 export const checkpointHash = checkpoint => createHash('sha256').update(checkpoint).digest('hex');
+export const isReportNotice = kind => kind === 'completion' || kind === 'handoff';
 
 function existingNotice(state, workerId, stop, kind) {
   return Object.values(state.notices).find(n => n.workerId === workerId && n.stop === stop &&
-    n.kind === kind && !(kind === 'completion' && n.status === 'stale'));
+    n.kind === kind && !(isReportNotice(kind) && n.status === 'stale'));
 }
 
 export const recipientFor = (state, workerId) => state.workers[workerId]?.recipient ??
@@ -27,19 +28,19 @@ export function planDisposition(state, args, checkpoint, materialEvidence = '') 
   if (!checkpoint.includes(evidence) && !(materialHold && materialEvidence.includes(evidence)))
     return reject('Evidence is absent from the current checkpoint or eligible final reply/status evidence');
   const worker = state.workers[args.workerId];
-  const completion = args.action === 'acknowledge' ||
-    (args.action === 'notify' && args.kind === 'completion');
-  if (completion && args.reportHash !== checkpointHash(checkpoint))
+  const report = args.action === 'acknowledge' ||
+    (args.action === 'notify' && isReportNotice(args.kind));
+  if (report && args.reportHash !== checkpointHash(checkpoint))
     return reject('Checkpoint changed or report hash missing; inspect current report');
   if (args.action === 'notify') {
-    if (!args.kind || !recipientFor(state, args.workerId))
+    if (!args.kind || !recipientFor(state, args.workerId) || (args.kind === 'handoff' && !worker.recipient))
       return reject('Material kind and exact coordinator binding required');
     const existing = existingNotice(state, args.workerId, args.stop, args.kind);
     if (existing) return reject(`Notice already ${existing.status}`);
     return { kind: 'notify', notice: { workerId: args.workerId, stop: args.stop,
       kind: args.kind, text: evidence, route: worker.route,
       ...(worker.recipient ? { recipient: worker.recipient } : {}),
-      ...(completion ? { reportHash: args.reportHash } : {}) } };
+      ...(report ? { reportHash: args.reportHash } : {}) } };
   }
   if (args.action === 'pause') return { kind: 'pause' };
   if (args.action === 'acknowledge') return { kind: 'acknowledge' };

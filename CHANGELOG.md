@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.21] - 2026-12-04
+
+- A settled delegated result can be handed to its exact owner for review without pausing the worker or claiming the whole assignment is done. A genuine blocker still pauses the worker.
+- Prompt holds identify the observed source and UI kind where available, without storing dialog content or clearing unknown approvals.
+
 ## [0.7.20] - 2026-12-04
 
 - Completed child reports are no longer marked sent when the owner only sees an alert. Reports stay pending while the owner is protected, then enter the exact owner's session once eligible. The alert does not answer a decision or lift a pause.

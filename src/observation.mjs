@@ -15,7 +15,7 @@ import { readyWorkerRegistration } from './bindings.mjs';
 import { commitReady } from './registration.mjs';
 import { SCHEMA_VERSION, MAX_FINAL_REPLY_BYTES, readObservation, readSupervisor, isId, validTaskQuestion } from './contracts.mjs';
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
-import { guardPromptUI } from './prompt-guard.mjs';
+import { guardPromptUI, hostPromptCause } from './prompt-guard.mjs';
 import { prerequisitePath, readPrerequisite, validPrerequisiteFiles, inputFilePresent, namesPrerequisite } from './prerequisites.mjs';
 
 const replyText = entry => Array.isArray(entry?.message?.content) ? entry.message.content
@@ -69,6 +69,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   let hold = false;
   let holdReason;
   let holdError;
+  let holdPrompt;
   let parkedReport;
   let lastObserved;
   let stopVersion = 0;
@@ -118,6 +119,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     const saved = { ...value, schemaVersion: SCHEMA_VERSION, hold, version: stopVersion,
       holdReason: owner.managedInput && hold ? holdReason ?? 'restored' : undefined,
       holdError: hold ? holdError : undefined,
+      holdPrompt: hold && holdReason === 'prompt' ? holdPrompt : undefined,
       parkedReport: owner.managedInput ? parkedReport : undefined,
       commandReport: owner.managedInput && holdReason === 'typing' ? commandReport : undefined,
       ...(promptScope ? { promptScope: promptScope.snapshot() } : {}) };
@@ -135,7 +137,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         holdReason = 'error';
         holdError = { kind: 'checkpoint', at: new Date().toISOString() };
         await atomicJson(`${root}/observation-${owner.workerId}.json`, {
-          ...saved, outcome: 'error', stop: null, hold: true, holdReason: 'error', holdError, parkedReport: undefined,
+          ...saved, outcome: 'error', stop: null, hold: true, holdReason: 'error', holdError, holdPrompt: undefined, parkedReport: undefined,
           ...(checkpoint !== undefined && saved.outcome === 'completed' && !saved.hold &&
             saved.stop && saved.finalReply ?
             { checkpointRecovery: { report: saved, hash: checkpointHash(checkpoint) } } : {}),
@@ -243,10 +245,12 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       void observe({ session: currentSession(ctx), outcome: 'unknown', stop: null }, ctx);
     });
   };
-  const externalPrompt = ctx => {
+  const externalPrompt = (ctx, cause) => {
     invalidatePendingStart('a separate Pi prompt opened');
     if (preparing) { preparing.interrupted = true; stopVersion++; return; }
     if (!worker) return;
+    // A native lifecycle event may mirror an earlier synchronous UI call.
+    if (holdReason !== 'prompt' || cause?.source !== 'host-lifecycle' || !holdPrompt) holdPrompt = cause;
     hold = true;
     holdReason = 'prompt';
     holdError = undefined;
@@ -260,14 +264,14 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   const promptsFor = ctx => {
     if (!prompts) {
       promptUI = ctx.ui;
-      prompts = guardPromptUI(promptUI, () => externalPrompt(ctx), promptScope);
+      prompts = guardPromptUI(promptUI, cause => externalPrompt(ctx, cause), promptScope);
     }
     if (ctx.ui !== promptUI || !prompts.intact) throw new Error('Worker prompt guard unavailable');
     return prompts;
   };
-  pi.on('ui_prompt_start', (_event, ctx) => {
-    if (prompts) prompts.start();
-    else externalPrompt(ctx);
+  pi.on('ui_prompt_start', (event, ctx) => {
+    if (prompts) prompts.start(event.kind);
+    else externalPrompt(ctx, hostPromptCause(event.kind));
   });
   pi.on('ui_prompt_end', () => {
     prompts?.end();
@@ -289,7 +293,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     stopTerminalInput?.();
     stopTerminalInput = undefined;
     worker = undefined;
-    holdReason = undefined; holdError = undefined; parkedReport = undefined; lastObserved = undefined;
+    holdReason = undefined; holdError = undefined; holdPrompt = undefined; parkedReport = undefined; lastObserved = undefined;
     prompts?.dispose(); prompts = undefined; promptUI = undefined;
     if (ctx.mode !== 'tui' || !socketPath || !paneId || process.env.HERDR_ENV !== '1') return;
     try { promptsFor(ctx); }
@@ -321,6 +325,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           hold = prior.hold || prior.bootstrapPending === true || promptInterrupted;
           holdReason = hold ? promptInterrupted ? 'prompt' : prior.holdReason ?? 'restored' : undefined;
           holdError = hold && !promptInterrupted ? prior.holdError : undefined;
+          holdPrompt = promptInterrupted ? holdPrompt : hold ? prior.holdPrompt : undefined;
           parkedReport = promptInterrupted ? undefined : prior.parkedReport;
           lastObserved = prior;
           if (Number.isSafeInteger(prior.version) && prior.version >= 0)
