@@ -593,6 +593,8 @@ test('a concurrent external prompt invalidates management selection and keeps th
   assert.equal(f.worker.continuation.hold, true);
   assert.equal((await f.state()).workers[f.workerId()].paused, false);
   assert.match(f.worker.notifications.at(-1)[0], /Session or prompt changed/);
+  await f.worker.continuation.flushObservations();
+  assert.deepEqual((await f.observation()).holdPrompt, { source: 'shared-ui', kind: 'input' });
   assert.equal((await readdir(f.root)).some(name => /^management-/.test(name)), false);
 });
 

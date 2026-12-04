@@ -2761,6 +2761,40 @@ test('P6 same-workspace sibling owners receive only their assigned notices; user
   assert.equal((await readJson(join(f.root, `receipt-${pendingNotice.id}.json`))).status, 'sent');
 });
 
+test('P6 review handoff reports a rollout caveat without pausing the writer', async t => {
+  const f = await fixture(t);
+  await registerManualOwner(f.worker);
+  await f.workerStart();
+  await f.authorize();
+  const child = (await f.worker.spawn(task)).details;
+  await f.worker.wait({ kind: 'child', children: [child.workerId] });
+  const writer = f.children[0].native;
+  const evidence = 'Local candidate ready for independent review. Rollout remains blocked.';
+  writer.assistant(evidence);
+  await writer.emit('agent_settled');
+  const { stop } = await readJson(join(f.root, `observation-${child.workerId}.json`));
+  const checkpoint = await readFile((await f.state()).workers[child.workerId].checkpoint, 'utf8');
+  const request = { workerId: child.workerId, stop, action: 'notify', kind: 'handoff', evidence };
+  assert.match((await f.supervisor.dispose(request)).content[0].text, /hash missing/);
+  request.reportHash = checkpointHash(checkpoint);
+  assert.match((await f.supervisor.dispose(request)).content[0].text, /Material notice sent/);
+  assert.match((await f.supervisor.dispose(request)).content[0].text, /already sent/);
+  const state = await f.state();
+  assert.equal(state.workers[child.workerId].paused, false);
+  assert.equal(state.ownerWaits[f.workerId()], undefined);
+  assert.equal(f.worker.messages.length, 1);
+  assert.match(f.worker.messages[0][0].content, /handoff.*Rollout remains blocked/);
+  assert.equal(f.worker.messages[0][1].triggerTurn, true);
+
+  await writer.ctx.ui.confirm('Actual approval');
+  writer.assistant('A later attempt is held.');
+  await writer.emit('agent_settled');
+  const held = await readJson(join(f.root, `observation-${child.workerId}.json`));
+  const refused = await f.supervisor.dispose({ ...request, stop: held.stop });
+  assert.match(refused.content[0].text, /held/i);
+  assert.equal(f.worker.messages.length, 1, 'handoff cannot bypass a genuine hold');
+});
+
 for (const mode of ['busy', 'decision', 'paused', 'prompt']) test(`P6 does not interrupt a ${mode} owner with report mail`, async t => {
   const f = await fixture(t);
   await registerManualOwner(f.worker);

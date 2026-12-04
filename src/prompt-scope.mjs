@@ -14,20 +14,20 @@ export function createPromptScope({ Editor } = {}) {
   let active = 0;
   let invalidated = false;
 
-  const signal = () => {
+  const signal = cause => {
     revision++;
-    for (const listener of listeners) listener();
+    for (const listener of listeners) listener(cause);
   };
-  const track = invoke => {
+  const track = (invoke, cause = { source: 'host-scope' }) => {
     active++;
     try {
-      signal();
+      signal(cause);
       return Promise.resolve(invoke()).finally(() => { active--; });
     } catch (error) { active--; throw error; }
   };
   const invalidate = () => {
     // Restoring a hook cannot disprove missed UI during the gap.
-    if (!invalidated) { invalidated = true; signal(); }
+    if (!invalidated) { invalidated = true; signal({ source: 'integrity' }); }
   };
   const checkHooks = () => {
     for (const hook of hooks) {
@@ -76,7 +76,7 @@ export function createPromptScope({ Editor } = {}) {
       return [name, ui[name]];
     }));
     const wrappers = new Map([...originals].map(([name, original]) =>
-      [name, (...args) => track(() => original.apply(ui, args))]));
+      [name, (...args) => track(() => original.apply(ui, args), { source: 'shared-ui', kind: name })]));
     try {
       for (const [name, wrapped] of wrappers) {
         ui[name] = wrapped;

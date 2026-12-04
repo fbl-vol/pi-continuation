@@ -2,25 +2,25 @@
 
 An experimental **ordinary Pi extension** for explicitly registered Herdr-managed Pi TUI sessions. Load it through normal Pi package/extension startup; no SDK launcher, first-command-line-option rule or Pi fork is required. Installation alone registers and activates nothing.
 
-**This version: `v0.7.20`, for controlled trials—not general replacement readiness.** Check [GitHub releases](https://github.com/fbl-vol/pi-continuation/releases) for published versions; npm publication remains disabled (`private: true`). The coordinating-owner workflow was exercised in isolated tests and scripted Linux Pi/Herdr rehearsals. Representative real-agent and installed-release acceptance are not established. The known same-decision reassessment limitation remains. Native Windows and macOS runtime support is not verified; macOS validation is deferred. Existing-worker migration is not included. [The bounded parity scenarios](docs/extension-parity.md) define the outcome; [the contract](docs/contract.md) and [validation](docs/validation.md) describe protections and limits.
+**This version: `v0.7.21`, for controlled trials—not general replacement readiness.** Check [GitHub releases](https://github.com/fbl-vol/pi-continuation/releases) for published versions; npm publication remains disabled (`private: true`). The coordinating-owner workflow was exercised in isolated tests and scripted Linux Pi/Herdr rehearsals. Representative real-agent and installed-release acceptance are not established. The known same-decision reassessment limitation remains. Native Windows and macOS runtime support is not verified; macOS validation is deferred. Existing-worker migration is not included. [The bounded parity scenarios](docs/extension-parity.md) define the outcome; [the contract](docs/contract.md) and [validation](docs/validation.md) describe protections and limits.
 
 ## What it does
 
 - Pins a worker's current saved Pi session, checkpoint, terminal, pane, cwd and workspace. A replacement/fork never silently inherits registration.
 - Uses Pi lifecycle/persistence/messaging and Herdr's existing identity/status reporting. The dedicated supervisor interprets the final reply and checkpoint against the **whole assignment**, including follow-ups. A favorable review alone is not completion; interpretation never grants new authority.
-- Shows assignment owners completed child reports as incoming mail. A busy owner gets an alert immediately and the report in context after its current tools finish, without starting an extra turn. A paused owner or an owner with protected input sees an alert without a wake or a change to the pending decision. The report stays pending until the exact owner can receive it; it is not marked sent until it enters the owner's session. Blocker and decision notice delivery is unchanged.
+- Shows assignment owners completed child reports as incoming mail. A settled delegated worker can hand off a review-ready result without being paused or marked complete; a genuine blocker still pauses it. A busy owner gets an alert immediately and the report in context after its current tools finish, without starting an extra turn. A paused owner or an owner with protected input sees an alert without a wake or a change to the pending decision. The report stays pending until the exact owner can receive it; it is not marked sent until it enters the owner's session. Blocker and decision notice delivery is unchanged.
 - Gives blocked workers attention even mid-turn, before an assistant stop exists. Herdr status evidence is explicitly labeled, not a fabricated worker reply or resumable native stop. Blocked/held workers cannot be resumed or declared complete. Genuine approval requests require a decision/pause, not invented approval.
 - Keeps human-confirmed global, route and worker control. Only the scoped delegation path can enroll its newly created worker without per-worker confirmation; model tools cannot otherwise activate scopes or clear user holds. Escape, failed settled turns and observed shared-UI prompts create sticky holds. Since v0.3.3, intermediate tool failures no longer latch a hold by themselves; v0.3.2 retains the earlier behavior. In the start workflow, ordinary submitted tasks release only their provisional typing fence; alpha.1/advanced registration retains its existing sticky keyboard hold.
 - Delivers through a worker-owned local receiver, not `agent.prompt`. A final Herdr identity/status/sequence check precedes addressed delivery; the receiver rechecks exact native stop, session, owner, hold and pauses. One-use receipts prevent replay. Uncertain delivery pauses for inspection, not retry.
 - Bounds unchanged progress at two nudges and unresolved supervisor attention at one corrective wake before worker-local escalation. Material completion/blocker/decision notices go only to an exact coordinator; definite deferral stays pending, uncertainty pauses, stale completion is discarded.
 - Retains selected-worker ownership fencing and paused handoff/rollback history. Source preparation is not authorization to install an adapter or migrate live supervision.
 
-## Install v0.7.20 after publication
+## Install v0.7.21 after publication
 
 Once the tag is available on GitHub, start with a disposable Pi profile and disposable Herdr sessions. The installed Herdr Pi integration must report saved session identity and state. Earlier advanced-workflow trials used Linux with Pi 1.5.2 and Herdr 0.9.5 (protocol 22); alpha.2's downloaded package was discovered and bound with Pi 1.5.0 and 1.5.2 without a model request.
 
 ```sh
-pi install git:github.com/fbl-vol/pi-continuation@v0.7.20
+pi install git:github.com/fbl-vol/pi-continuation@v0.7.21
 ```
 
 Installation changes that profile's Pi settings; restart or reload the intended Pi session afterward. To upgrade an existing pinned installation, run the same install command with the new tag; `pi update --extensions` alone does not advance a pinned tag. Other running sessions keep their loaded code until individually restarted or reloaded. A full restart resolved a stale menu after `/reload` in a controlled trial; restart the intended session if reloading does not pick up the update. It does **not** register workers, activate scopes or replace an existing continuation owner. Use the explicit setup below. Do not run two continuation owners over the same worker or migrate an existing worker without a separately planned pilot.
@@ -30,7 +30,7 @@ Before using the launch, recovery or owner decision workflows, restart or reload
 To remove this package from the same profile:
 
 ```sh
-pi remove git:github.com/fbl-vol/pi-continuation@v0.7.20
+pi remove git:github.com/fbl-vol/pi-continuation@v0.7.21
 ```
 
 Removal does not delete retained continuation state or session history. Release tarballs are also available as GitHub assets. See [the changelog](CHANGELOG.md).

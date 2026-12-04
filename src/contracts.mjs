@@ -19,7 +19,7 @@ import { readJson } from './store.mjs';
  * @typedef {{paused: boolean, coordinator?: NativeBinding & {id: string}, reason?: string}} Route
  * @typedef {{id: string, workerId: string, stop?: string, route: string, reportHash?: string,
  *   recipient?: NativeBinding & {id: string, role: 'owner'},
- *   kind: 'completion'|'blocker'|'decision', text: string,
+ *   kind: 'completion'|'handoff'|'blocker'|'decision', text: string,
  *   status: 'pending'|'sending'|'sent'|'stale'|'uncertain'|'resolved'}} Notice
  * @typedef {{id: string, workerId: string, stop: string, ownerToken: string,
  *   status: 'sending'|'rejected'}} Intent
@@ -213,7 +213,7 @@ export function decodeSupervisor(record) {
   }
   for (const value of Object.values(state.dispositions)) {
     if (typeof value.stop !== 'string' ||
-        !['resume', 'acknowledge', 'pause', 'completion', 'blocker', 'decision'].includes(value.action)) invalid();
+        !['resume', 'acknowledge', 'pause', 'completion', 'handoff', 'blocker', 'decision'].includes(value.action)) invalid();
   }
   for (const [id, notice] of Object.entries(state.notices)) {
     if (notice.id !== id || typeof notice.workerId !== 'string' || typeof notice.text !== 'string' ||
@@ -222,7 +222,7 @@ export function decodeSupervisor(record) {
         !Object.hasOwn(state.routes, notice.route) ||
         (notice.recipient !== undefined && (!object(notice.recipient) || !isId(notice.recipient.id) ||
           notice.recipient.role !== 'owner' || !isId(notice.recipient.sessionId))) ||
-        !['completion', 'blocker', 'decision'].includes(notice.kind) ||
+        !['completion', 'handoff', 'blocker', 'decision'].includes(notice.kind) ||
         !['pending', 'sending', 'sent', 'stale', 'uncertain', 'resolved', 'archived'].includes(notice.status)) invalid();
     if (notice.unsentRecipient !== undefined && (version !== 2 || notice.kind !== 'blocker' ||
         notice.status !== 'pending' || !object(notice.unsentRecipient) || !isId(notice.unsentRecipient.id))) invalid();
@@ -282,6 +282,12 @@ export function decodeObservation(record) {
   if (record.hold !== undefined && typeof record.hold !== 'boolean') invalid();
   if (record.holdReason !== undefined &&
       !['typing', 'interruption', 'prompt', 'error', 'restored'].includes(record.holdReason)) invalid();
+  if (record.holdPrompt !== undefined) {
+    const prompt = record.holdPrompt;
+    if (!object(prompt) || !['shared-ui', 'host-lifecycle', 'host-scope', 'integrity'].includes(prompt.source) ||
+        (prompt.kind !== undefined && !['select', 'confirm', 'input', 'editor', 'custom'].includes(prompt.kind)) ||
+        record.hold !== true) invalid();
+  }
   if (record.holdError !== undefined) {
     const error = record.holdError;
     if (!object(error) || !['run', 'checkpoint'].includes(error.kind) ||
