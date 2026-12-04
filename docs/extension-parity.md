@@ -159,7 +159,11 @@ explicit launch can reconcile matching durable refusal evidence without replayin
 the old attempt. For a historical `start-requested` record without a saved Pi
 session, explicit `/start-implementation` can offer to retire the exact attempt
 if Herdr confirms the original terminal is gone and the current supervisor is
-healthy. Confirm once to archive the pending marker and continue the new launch.
+healthy. A saved Herdr observation diagnostic does not override fresh health
+from the exact supervisor; real pauses and other faults still block. Confirm
+once to archive the pending marker and continue the new launch. Blank enrollment
+can prepare Pi's deferred session directory to pin identity; only Pi persists
+the actual journal when the first real task starts.
 The old startup outcome remains unknown; nothing is retried and no pauses are
 lifted by retirement. If the evidence changes, the pending marker stays in place.
 This is not automatic enrollment on package installation and does not waive

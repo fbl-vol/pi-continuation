@@ -11,7 +11,7 @@ import { observe } from './subscription.mjs';
 import { sendAction, ownerAlive, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
   ownerRolloverBlocker, selectedReviewFinding, validReviewFindings, validTaskQuestion, matchesTaskQuestion } from './contracts.mjs';
-import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
+import { diagnostics, observationOperations, workerStartRefusal } from './diagnostics.mjs';
 import { abandonLaunchApproval, abandonLaunchAssignment, archiveLaunchNotices, closeLaunchAssignment,
   endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, recordAssignmentOutcome, spawnPath,
   startRetainedAssignment, supervisorPendingPath, supervisorStartPath, withSupervisorStartupFence } from './delegation.mjs';
@@ -32,9 +32,6 @@ const heldReport = 'Report held; requested action was not accepted. Do not retry
   'After explicit human Clear, fresh attention may allow reassessment of the same current report and stop ID. ' +
   'Clear is not action approval, scope activation or permission to replay a delivered action.';
 const observationPause = 'Herdr observation lost';
-const observationOperations = {
-  connection: 'observe Herdr', handshake: 'subscribe to Herdr', snapshot: 'read Herdr snapshot',
-};
 const observationCauses = {
   connection: 'Herdr connection lost', handshake: 'Herdr subscription handshake failed',
   snapshot: 'Herdr snapshot unavailable',

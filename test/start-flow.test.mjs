@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { access, readFile, readdir, rm, mkdir } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { startFixture } from './fixtures/start-flow.mjs';
 import { atomicJson, readJson } from '../src/store.mjs';
@@ -304,9 +304,10 @@ for (const receipt of ['missing', 'accepted', 'mismatched sent']) {
 }
 
 test('blank start sends no task and the first ordinary task persists its journal before one-use continuation', { timeout: 10000 }, async t => {
-  const f = await startFixture(t, { blank: true });
-  await assert.rejects(access(f.worker.file), { code: 'ENOENT' });
+  const f = await startFixture(t, { blank: true, lazyJournalDirectory: true });
+  await assert.rejects(access(dirname(f.worker.file)), { code: 'ENOENT' });
   await start(f);
+  await access(dirname(f.worker.file));
   await assert.rejects(access(f.worker.file), { code: 'ENOENT' });
   const state = await f.state(), binding = state.workers[f.workerId()];
   assert.equal(state.paused, false);

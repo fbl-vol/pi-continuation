@@ -3,6 +3,10 @@ const codes = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOSPC', 'EIO', 'EISDIR',
   'IPC_TIMEOUT', 'IPC_CLOSED', 'IPC_FRAME', 'INVALID_RECORD', 'UNSUPPORTED_FORMAT',
   'MANAGEMENT_REFUSAL', 'OWNERSHIP_FENCE', 'WORKER_CONFLICT', 'WORKER_RETIRED', 'WORKER_STOPPED', 'WORKER_LIVE', 'DELIVERY_PENDING']);
 
+export const observationOperations = {
+  connection: 'observe Herdr', handshake: 'subscribe to Herdr', snapshot: 'read Herdr snapshot',
+};
+
 const startMessages = {
   WORKER_CONFLICT: 'Worker registration conflict changed or cannot be replaced; inspect supervisor status.',
   WORKER_RETIRED: 'This worker session was retired; it cannot be registered again.',
