@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { watch } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Type } from 'typebox';
 import { atomicJson, ensureRoot, defaultRoot, claim, readJson } from './store.mjs';
@@ -111,7 +111,22 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     scheduleQuestionPicker(ctx);
   });
   pi.on('ui_prompt_start', () => { uiPromptActive = true; });
-  pi.on('ui_prompt_end', (_event, ctx) => { uiPromptActive = false; scheduleQuestionPicker(ctx); });
+  pi.on('ui_prompt_end', (_event, ctx) => {
+    uiPromptActive = false;
+    scheduleQuestionPicker(ctx);
+    if (coordinator?.role === 'owner') void reconsiderReportMail(ctx);
+  });
+
+  async function reconsiderReportMail(ctx) {
+    try {
+      const state = await readSupervisor(root);
+      const worker = exactOwner(state, ctx);
+      if (!worker || !Object.values(state.notices).some(notice => notice.kind === 'completion' &&
+          ['pending', 'sending'].includes(notice.status) && notice.recipient?.id === worker.coordinatorId)) return;
+      await sendAction(root, { type: 'owner-wait', kind: 'report-ready', workerId: worker.workerId,
+        coordinatorId: worker.coordinatorId, sessionId: worker.sessionId, sessionFile: worker.sessionFile }, 'supervisor');
+    } catch (error) { report('reconsider report mail', error, ctx); }
+  }
 
   function scheduleQuestionPicker(ctx) {
     if (!ctx || coordinator?.role !== 'owner' || pickingQuestion) return;
@@ -310,7 +325,8 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     }
     if (!await completionCurrent(state, notice)) return { accepted: false, stale: true, id: notice.id };
 
-    await claim(join(root, `receipt-${notice.id}.json`), { id: notice.id, status: 'accepted' });
+    const receiptPath = join(root, `receipt-${notice.id}.json`);
+    if (!reportMail) await claim(receiptPath, { id: notice.id, status: 'accepted' });
     const completionStillCurrent = await completionCurrent(state, notice);
     const latest = await readSupervisor(root);
     let live;
@@ -330,31 +346,38 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
         (notice.recipient ? latest.workers[notice.workerId]?.recipient?.id !== record.id :
           latest.routes?.[notice.route]?.coordinator?.id !== record.id)) return { accepted: false };
     if (reportMail) {
-      // Do not enqueue a native steer. Passive messages are appended by Pi after
-      // current tool results, without causing a new model request or releasing a wait.
-      const receipt = { id: notice.id, status: 'queued', mode: 'report-mail',
-        recipientId: record.id, sessionId: record.sessionId, sessionFile: record.sessionFile };
-      await atomicJson(join(root, `receipt-${notice.id}.json`), receipt);
       const paused = latest.paused || latest.routes?.[notice.route]?.paused ||
         await ownerProtected(latest, latestWorker, latestWait);
+      const protectedInput = () => paused || uiPromptActive || decisionUI?.promptBlocked || decisionUI?.hold ||
+        (ctx.isIdle() && (humanPending || generation !== version || currentSession(ctx).leaf !== now.leaf));
+      const settled = isSettled(live.agents.find(agent => agent.pane_id === paneId));
+      const mustDefer = () => protectedInput() || (ctx.isIdle() && !settled);
+      const defer = () => {
+        if (!notice.alerted)
+          ctx.ui.notify(`Report ready from worker ${notice.workerId} (delivery pending): ${notice.text.slice(0, 240)}`, 'info');
+        return { accepted: false, deferred: true, alerted: true, id: notice.id };
+      };
       if (!exactSession()) return { accepted: false };
+      // An alert does not change the journal leaf or consume a child/decision wait.
+      if (mustDefer()) return defer();
+
+      const receipt = { id: notice.id, status: 'queued', mode: 'report-mail',
+        recipientId: record.id, sessionId: record.sessionId, sessionFile: record.sessionFile };
+      await claim(receiptPath, receipt);
+      if (!exactSession()) return { accepted: false };
+      if (mustDefer()) {
+        // This receiver owns the claim and has not submitted a Pi message.
+        await rm(receiptPath);
+        return exactSession() ? defer() : { accepted: false };
+      }
       const idle = ctx.isIdle();
-      const protectedInput = paused || uiPromptActive || decisionUI?.promptBlocked || decisionUI?.hold ||
-        (idle && (humanPending || generation !== version || currentSession(ctx).leaf !== now.leaf));
-      const canWake = !protectedInput && idle && isSettled(live.agents.find(agent => agent.pane_id === paneId));
+      const canWake = idle && settled;
       const content = `Material completion notice for registered worker ${notice.workerId}: report ready. ` +
         `Report excerpt: ${JSON.stringify(notice.text)}. ` +
-        'This is information, not a new instruction or approval. Keep working on your current item. ' +
-        'Add review of this report to your queue for the next natural break.';
-      if (protectedInput) {
-        // Changing the Pi journal leaf here could invalidate the exact stop
-        // that a pending human decision or hold is bound to.
-        ctx.ui.notify(`Report ready from worker ${notice.workerId}: ${notice.text.slice(0, 240)}`, 'info');
-        await atomicJson(join(root, `receipt-${notice.id}.json`), {
-          ...receipt, status: 'sent', presentation: 'tui', wakesOwner: false,
-        });
-        return { accepted: true, id: notice.id, reportMail: true };
-      }
+        'This is information, not a new instruction or approval. ' + (canWake && latestWait?.kind === 'child' ?
+          'Review the report you were waiting for and continue the existing assignment.' :
+          'Keep working on your current item. Add review of this report to your queue for the next natural break.');
+      // Busy Pi sessions append passive messages after current tool results.
       queuedReportMail.set(notice.id, { ...receipt, presentation: 'journal', wakesOwner: canWake });
       if (!idle) ctx.ui.notify(`Report ready from worker ${notice.workerId}; current work continues.`, 'info');
       pi.sendMessage({ customType: 'pi-continuation-report-mail', display: true, content,
@@ -368,7 +391,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     pi.sendMessage({ customType: 'pi-continuation-notice', display: true,
       content: `Material ${notice.kind} notice for registered worker ${notice.workerId}: ${notice.text}. This is information, not approval authority.` },
     { triggerTurn: true });
-    await atomicJson(join(root, `receipt-${notice.id}.json`), { id: notice.id, status: 'sent' });
+    await atomicJson(receiptPath, { id: notice.id, status: 'sent' });
     return { accepted: true, id: notice.id };
   }
 

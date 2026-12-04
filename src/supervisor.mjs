@@ -280,10 +280,11 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
   const reportMailReceipt = (notice, receipt) => receipt.mode === 'report-mail' && receipt.id === notice.id &&
     receipt.recipientId === notice.recipient?.id && receipt.sessionId === notice.recipient.sessionId &&
     receipt.sessionFile === notice.recipient.sessionFile;
-  const flushNotices = async () => {
+  const flushNotices = async reportRecipient => {
     if (!active() || !allowExperimentalActivation || !subscriptionLive || !lastSnapshot) return;
     if (await settleReportMail()) await commit();
     for (const notice of Object.values(state.notices ?? {})) {
+      if (reportRecipient && (notice.kind !== 'completion' || notice.recipient?.id !== reportRecipient)) continue;
       // Historical abandonment retains unknown pending outcomes for inspection,
       // but a later route coordinator must never replay a retired sender's notice.
       if (notice.status !== 'pending' || !state.workers[notice.workerId]) continue;
@@ -331,6 +332,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         }
         if (receipt.accepted === false && receipt.deferred === true && receipt.id === notice.id) {
           notice.status = 'pending';
+          if (reportMail && receipt.alerted === true) notice.alerted = true;
           await commit();
           continue;
         }
@@ -975,6 +977,11 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     if (!sameOccupant(live.agents.find(a => a.pane_id === worker.paneId), worker)) return { accepted: false };
     const recipient = await coordinatorCandidate(root, request.coordinatorId, state, live, paneId);
     if (recipient.role !== 'owner' || recipient.sessionId !== worker.sessionId) return { accepted: false };
+    if (request.kind === 'report-ready') {
+      lastSnapshot = live;
+      await flushNotices(recipient.id);
+      return { accepted: true };
+    }
     if (request.kind === 'submit-decision') {
       try { return await submitOwnerDecision(worker, request.decision); }
       catch { return { accepted: false, message: 'Decision evidence unavailable or commit uncertain; inspect the exact wait before proceeding' }; }
@@ -1432,7 +1439,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           dispose(args.kind);
           await commit();
           await flushNotices();
-          return `Material notice ${notice.status}`;
+          return `Material notice ${notice.status}${notice.status === 'pending' && notice.alerted ? ' (alert shown)' : ''}`;
         }
         if (plan.kind === 'pause' || plan.kind === 'acknowledge') {
           dispose(plan.kind);
