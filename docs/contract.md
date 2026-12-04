@@ -36,7 +36,12 @@ read-only subdelegations. A material notice persists the recipient with its work
 and route. The supervisor rechecks live Herdr identity, native stop/checkpoint,
 route pause and ownership before addressed delivery; the recipient independently
 checks its session, binding, owner token, notice status, wait state and one-use
-receipt. A busy or user-waiting owner defers before acceptance. An ambiguous
+receipt. Ordinary notices defer while the owner is busy or waiting for the user.
+Completion mail can enter a busy owner's context after current tool results
+without starting another turn. A paused or otherwise protected owner can see an
+alert, but the report stays pending without changing the owner journal or wait.
+When the protection clears, the exact recipient is checked again. An eligible
+idle owner is woken; an alert alone is not delivery. An ambiguous
 owner-bound delivery pauses only that child; old route-coordinator notices keep
 their route-level behavior. Loss of an owner recipient similarly isolates only
 its child. Same-workspace owner siblings never share an implicit inbox. Neither
@@ -47,8 +52,10 @@ IDs, or a user-decision wait, through the existing supervisor owner endpoint. It
 cannot clear a user wait. A current completed owner stop is acknowledged while
 waiting so it cannot be nudged again when the wait ends; this is not assignment
 completion. A matching material notice consumes a child wait only after the
-existing receipt confirms delivery. A user wait defers all notices to that owner
-and rejects further delegation, including inherited already-dispatched children.
+receipt confirms delivery (for completion mail, the report must be in the exact
+owner's journal). A user wait defers delivery into the owner session and rejects
+further delegation, including inherited already-dispatched children. Historical
+alert-only receipts are retained; they are not replayed automatically.
 Direct owner continuation is refused at the disposition and effect boundary.
 `/continuation` → **Submit owner decision** captures the exact entered
 text, bound to the current owner, assignment, wait ID and settled stop. The

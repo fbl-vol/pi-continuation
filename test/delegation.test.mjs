@@ -2761,16 +2761,31 @@ test('P6 same-workspace sibling owners receive only their assigned notices; user
   assert.equal((await readJson(join(f.root, `receipt-${pendingNotice.id}.json`))).status, 'sent');
 });
 
-for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives without waking a ${mode} owner`, async t => {
+for (const mode of ['busy', 'decision', 'paused', 'prompt']) test(`P6 does not interrupt a ${mode} owner with report mail`, async t => {
   const f = await fixture(t);
   await registerManualOwner(f.worker);
   await f.workerStart();
   await f.authorize();
   const child = (await f.worker.spawn(task)).details;
   if (mode === 'decision') await f.worker.wait({ kind: 'user' });
+  else await f.worker.wait({ kind: 'child', children: [child.workerId] });
   if (mode === 'paused') await f.supervisorCommand(`pause worker ${f.workerId()}`);
+  let closePrompt;
+  let prompt;
+  if (mode === 'prompt') {
+    const closed = new Promise(resolve => { closePrompt = resolve; });
+    let opened;
+    const shown = new Promise(resolve => { opened = resolve; });
+    f.worker.select(async () => {
+      await f.worker.emit('ui_prompt_start');
+      opened();
+      await closed;
+      await f.worker.emit('ui_prompt_end');
+    });
+    prompt = f.worker.continuation.selectManagement(f.worker.ctx, 'Read-only fixture menu', []);
+    await shown;
+  }
   if (mode === 'busy') {
-    await f.worker.wait({ kind: 'child', children: [child.workerId] });
     f.worker.ctx.isIdle = () => false;
     f.agents.find(agent => agent.pane_id === 'w:p1').agent_status = 'working';
     await f.worker.emit('input', { source: 'interactive', text: 'Keep checking citations.' });
@@ -2785,7 +2800,7 @@ for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives 
   const result = await f.supervisor.dispose({ workerId: child.workerId, stop: observed.stop,
     action: 'notify', kind: 'completion', evidence: 'Report ready with evidence.',
     reportHash: checkpointHash(await readFile(before.workers[child.workerId].checkpoint, 'utf8')) });
-  assert.match(result.content[0].text, mode === 'busy' ? /Material notice sending/ : /Material notice sent/);
+  assert.match(result.content[0].text, mode === 'busy' ? /Material notice sending/ : /pending.*alert shown/);
   const { id } = Object.values((await f.state()).notices)[0];
   const path = join(f.root, `receipt-${id}.json`);
   if (mode === 'busy') {
@@ -2806,15 +2821,31 @@ for (const mode of ['busy', 'decision', 'paused']) test(`P6 report mail arrives 
   } else {
     assert.equal(f.worker.messages.length, 0);
     assert.ok(f.worker.notifications.some(([text]) => text.includes('Report ready with evidence.')));
-    assert.equal((await readJson(path)).presentation, 'tui');
-    assert.equal(f.worker.ctx.sessionManager.getLeafId(), ownerLeaf, 'mail must not invalidate an exact decision stop');
+    await assert.rejects(readJson(path), { code: 'ENOENT' }, 'alert must not claim a delivery receipt');
+    assert.equal(f.worker.ctx.sessionManager.getLeafId(), ownerLeaf, 'mail must not invalidate a protected stop');
+    assert.equal((await f.state()).notices[id].status, 'pending');
+    assert.deepEqual((await f.state()).ownerWaits, before.ownerWaits);
+    assert.equal((await f.state()).workers[f.workerId()].paused, before.workers[f.workerId()].paused);
+    if (mode === 'decision') return;
+
+    if (mode === 'prompt') {
+      await f.worker.wait({ kind: 'child', children: [child.workerId] }); // Reconsider while still protected.
+      assert.equal(f.worker.notifications.filter(([text]) => text.includes('delivery pending')).length, 1);
+      closePrompt();
+      await prompt;
+      // Neither Herdr status nor owner wait changes when this menu closes.
+      for (let i = 0; i < 50 && (await f.state()).notices[id].status !== 'sent'; i++)
+        await new Promise(resolve => setTimeout(resolve, 10));
+    } else await f.supervisorCommand(`activate worker ${f.workerId()}`);
+    assert.equal(f.worker.messages.length, 1, 'eligible idle owner receives the pending report');
+    assert.equal(f.worker.messages[0][1].triggerTurn, true);
+    await f.supervisorCommand(`activate worker ${f.workerId()}`);
+    assert.equal(f.worker.messages.length, 1, 'an already delivered report cannot be replayed');
   }
   assert.equal((await readJson(path)).status, 'sent');
   const after = await f.state();
   assert.equal(after.notices[id].status, 'sent');
-  if (mode === 'busy') assert.equal(after.ownerWaits[f.workerId()], undefined, 'journal delivery satisfies the matching child wait');
-  else assert.deepEqual(after.ownerWaits, before.ownerWaits);
-  assert.equal(after.workers[f.workerId()].paused, before.workers[f.workerId()].paused);
+  assert.equal(after.ownerWaits[f.workerId()], undefined, 'journal delivery satisfies the matching child wait');
 });
 
 for (const persisted of [true, false]) test(`P6 coordinator restore reconciles queued mail with ${persisted ? 'matching' : 'no'} journal entry`, async t => {

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.20] - 2026-12-04
+
+- Completed child reports are no longer marked sent when the owner only sees an alert. Reports stay pending while the owner is protected, then enter the exact owner's session once eligible. The alert does not answer a decision or lift a pause.
+
 ## [0.7.19] - 2026-12-04
 
 - `/start-implementation` can offer to retire the exact historical startup when the original Herdr terminal is gone and the current supervisor confirms it is healthy, even if an earlier Herdr disconnect is still recorded. The old attempt is not retried. Active pauses and other faults still block, with a more specific explanation.
