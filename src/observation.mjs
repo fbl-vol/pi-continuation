@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Type } from 'typebox';
-import { access, lstat, realpath, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicJson, atomicText, claim, defaultRoot, ensureRoot, readJson } from './store.mjs';
 import { checkoutRoot, delegatedStart, delegationAuthority, requireDelegationParent, spawnPath } from './delegation.mjs';
@@ -493,7 +493,11 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           try { await lstat(session.file); }
           catch (error) {
             if (error.code !== 'ENOENT') throw error;
-            record.pendingSession = join(await realpath(dirname(session.file)), basename(session.file));
+            const directory = dirname(session.file);
+            // Pi may defer creating this directory until the first turn. Make
+            // the directory available to pin identity, but leave the journal to Pi.
+            await mkdir(directory, { recursive: true });
+            record.pendingSession = join(await realpath(directory), basename(session.file));
           }
         }
         if (managed) await atomicText(checkpoint, managedCheckpointText(ctx));

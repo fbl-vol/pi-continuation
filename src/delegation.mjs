@@ -15,6 +15,7 @@ import { unresolvedDecisionAtStop } from './policy.mjs';
 import { agreedLaunchScope, managedCheckpointPath } from './checkpoint.mjs';
 import { isSettled, request, sameOccupant, snapshot } from './herdr.mjs';
 import { listenJson, ownerAlive, sendAction, supportsAssignmentAbandonment } from './ipc.mjs';
+import { observationOperations } from './diagnostics.mjs';
 
 const exec = promisify(execFile);
 export async function checkoutRoot(cwd) {
@@ -1812,7 +1813,8 @@ async function recoverSupervisorStartup(root, cwd, socketPath, allowed, confirm,
   const pending = await optionalRecord(pendingPath);
   if (pending === undefined) return;
   const id = pending?.token;
-  const blocked = () => refuse(`Supervisor startup ${id ?? 'unknown'} is unresolved; inspect before launching an owner`);
+  const blocked = (reason = 'inspect before launching an owner') =>
+    refuse(`Supervisor startup ${id ?? 'unknown'} is unresolved; ${reason}`);
   if (!isId(id) || !isId(pending.parent) || typeof pending.scope !== 'string' || parallelChat) blocked();
   const path = supervisorStartPath(root, id);
   const attempt = await optionalRecord(path);
@@ -1838,23 +1840,30 @@ async function recoverSupervisorStartup(root, cwd, socketPath, allowed, confirm,
     catch (error) { if (error.code === 'ENOENT') blocked(); throw error; }
     const { ownerToken, supervisorSession } = state;
     const lock = await optionalRecord(join(root, 'supervisor.lock'));
-    if (!isId(ownerToken) || !isId(supervisorSession) || !state.acceptStarts || state.paused || state.failure ||
-        lock?.token !== ownerToken || lock.sessionId !== supervisorSession || lock.pid !== state.ownerPid ||
+    if (!isId(ownerToken) || !isId(supervisorSession) || lock?.token !== ownerToken ||
+        lock.sessionId !== supervisorSession || lock.pid !== state.ownerPid ||
         (expected && (expected.ownerToken !== ownerToken || expected.supervisorSession !== supervisorSession)) ||
-        !await ownerAlive(root, ownerToken)) blocked();
+        !await ownerAlive(root, ownerToken)) blocked('the current supervisor identity could not be verified');
+    if (state.paused || !state.acceptStarts) blocked('the current supervisor is paused or not accepting starts');
+    // A recovered observer can retain a prior Herdr diagnostic. Verify current
+    // observation through the exact owner instead of clearing that history.
+    if (state.failure && !(state.failure.role === 'supervisor' &&
+        Object.values(observationOperations).includes(state.failure.operation)))
+      blocked('the current supervisor has a non-observation fault');
     const health = await sendAction(root, { type: 'reviewer-recovery-health', ownerToken,
       sessionId: supervisorSession }, 'supervisor').catch(() => undefined);
-    if (health?.healthy !== true) blocked();
+    if (health?.healthy !== true) blocked('the current supervisor did not confirm healthy observation');
     return state;
   };
   const owner = await healthyOwner();
-  if (!await historicalStartupTerminalAbsent(socketPath, old) || !await unchanged()) blocked();
+  if (!await historicalStartupTerminalAbsent(socketPath, old)) blocked('the old Herdr terminal is not proven absent');
+  if (!await unchanged()) blocked('the startup record or planning session changed');
   if (!await confirm('Retire the historical supervisor startup?',
     `Attempt ${id}: the original Herdr terminal is gone. Its startup outcome stays unknown; ` +
     'this will not retry it or change the current supervisor. Continue this new assignment using the running supervisor?'))
     return { cancelled: true };
   return withSupervisorStartupFence(root, id, async () => {
-    if (!await historicalStartupTerminalAbsent(socketPath, old)) blocked();
+    if (!await historicalStartupTerminalAbsent(socketPath, old)) blocked('the old Herdr terminal is not proven absent');
     const state = await healthyOwner(owner);
     const retiredPath = join(root, `supervisor-start-retired-${id}.json`);
     if (await optionalRecord(retiredPath) !== undefined || !await unchanged()) blocked();

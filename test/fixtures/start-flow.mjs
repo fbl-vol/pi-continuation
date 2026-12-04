@@ -9,7 +9,8 @@ import { bindContinuation } from '../../src/ordinary.mjs';
 import { endpoint } from '../../src/herdr.mjs';
 import { readJson } from '../../src/store.mjs';
 
-export async function startFixture(t, { blank = false, sessionManagerFactory, startOwnerServer, retainedSend, sendWorkerAction } = {}) {
+export async function startFixture(t, { blank = false, lazyJournalDirectory = false,
+  sessionManagerFactory, startOwnerServer, retainedSend, sendWorkerAction } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'continuation-start-')));
   const socketPath = process.platform === 'win32' ? `test-${randomUUID()}` : join(root, 'herdr.sock');
   const sockets = new Set();
@@ -38,7 +39,8 @@ export async function startFixture(t, { blank = false, sessionManagerFactory, st
   function native(paneId, options = {}) {
     const manager = sessionManagerFactory?.(root);
     const id = manager?.getSessionId() ?? randomUUID();
-    const file = manager?.getSessionFile() ?? join(root, `${id}.jsonl`);
+    const journalDirectory = lazyJournalDirectory ? join(root, 'sessions') : root;
+    const file = manager?.getSessionFile() ?? join(journalDirectory, `${id}.jsonl`);
     const handlers = new Map(), commands = new Map(), tools = new Map(), input = new Set();
     const entries = [], messages = [], notifications = [], confirmations = [];
     let leaf = 'initial', confirm = true, selection, answer;

@@ -735,7 +735,8 @@ for (const scenario of ['legacy absent', 'activation recorded', 'proof mismatche
     assert.equal(f.worker.confirmations.length, 0);
   });
 
-for (const scenario of ['closed', 'reused', 'cancel', 'terminal returns', 'owner pauses', 'terminal still present']) {
+for (const scenario of ['closed', 'reused', 'cancel', 'terminal returns', 'owner pauses', 'terminal still present',
+  'recovered disconnect', 'other fault', 'unhealthy after disconnect']) {
   test(`P1/P4 confirmed retirement of an exact old startup with a running supervisor: ${scenario}`, async t => {
     const old = { pane_id: 'w:old', terminal_id: 'old-terminal', workspace_id: 'w', tab_id: 'w:t1' };
     const snapshotPanes = scenario === 'reused' ? [{ ...old, terminal_id: 'replacement-terminal' }] :
@@ -751,6 +752,12 @@ for (const scenario of ['closed', 'reused', 'cancel', 'terminal returns', 'owner
     await atomicJson(attemptPath, attempt);
     await atomicJson(pendingPath, pending);
     const before = await f.state();
+    if (['recovered disconnect', 'other fault', 'unhealthy after disconnect'].includes(scenario)) {
+      await atomicJson(join(f.root, 'supervisor.json'), { ...before,
+        reason: 'Internal error: global continuation paused for inspection',
+        failure: { role: 'supervisor', operation: scenario === 'other fault' ? 'persist state' : 'observe Herdr', code: 'EPIPE' } });
+    }
+    if (scenario === 'unhealthy after disconnect') await f.supervisor.emit('ui_prompt_start');
     f.worker.confirm(async (title, message) => {
       assert.equal(title, 'Retire the historical supervisor startup?');
       assert.match(message, new RegExp(id));
@@ -761,16 +768,17 @@ for (const scenario of ['closed', 'reused', 'cancel', 'terminal returns', 'owner
     });
 
     const launch = f.worker.command('start-implementation', 'Implement W123-D04.');
-    if (['terminal returns', 'owner pauses', 'terminal still present'].includes(scenario))
+    const refusedBeforeConfirm = ['terminal still present', 'other fault', 'unhealthy after disconnect'].includes(scenario);
+    if (refusedBeforeConfirm || ['terminal returns', 'owner pauses'].includes(scenario))
       await assert.rejects(launch, /Supervisor startup .* is unresolved/);
     else await launch;
     const state = await f.state();
     assert.equal(state.ownerToken, before.ownerToken);
     assert.equal(state.supervisorSession, before.supervisorSession);
-    assert.equal(f.worker.confirmations.length, scenario === 'terminal still present' ? 0 : 1);
+    assert.equal(f.worker.confirmations.length, refusedBeforeConfirm ? 0 : 1);
     const retiredPath = join(f.root, `supervisor-start-retired-${id}.json`);
     assert.deepEqual(await readJson(attemptPath), attempt, 'retirement does not reclassify the old outcome');
-    if (scenario === 'closed' || scenario === 'reused') {
+    if (['closed', 'reused', 'recovered disconnect'].includes(scenario)) {
       assert.deepEqual(await readJson(retiredPath), pending);
       await assert.rejects(readJson(pendingPath), { code: 'ENOENT' });
       assert.deepEqual(f.effects, ['split', 'start', 'task']);
