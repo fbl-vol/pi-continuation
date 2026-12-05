@@ -469,6 +469,44 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             def join_supervision(pane):
                 management_action(pane, 'Join this session to supervision')
 
+            if model.reload_worker_join:
+                join_supervision(planner)
+                until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                binding = until('exact worker joined', lambda: next(iter(json.loads(state_path.read_text())['workers'].values()), None))
+                path = state_dir/f"observation-{binding['workerId']}.json"
+                def observation():
+                    return json.loads(path.read_text())
+                cli('agent', 'prompt', planner, 'Complete the disposable fixture task.')
+                until('native worker settles', lambda: observation()['outcome'] == 'completed' and not observation()['hold'])
+                cli('pane', 'send-text', planner, '/reload')
+                typing = until('reload typing fence', lambda: value if (value := observation()).get('parkedReport') else None)
+                # Preserve the shape retained by the old post-commit join failure.
+                retained = dict(typing, holdReason='restored', version=typing['version'] + 1)
+                retained.pop('commandReport', None)
+                replacement = path.with_suffix('.tmp')
+                replacement.write_text(json.dumps(retained))
+                replacement.replace(path)
+                cli('agent', 'send-keys', planner, 'enter')
+                until('Pi reload completed', lambda: 'Reloaded keybindings' in visible(planner))
+                if baseline:
+                    assert 'restore observation failed (INVALID_RECORD)' in visible(planner)
+                    assert 'restore registration failed (UNEXPECTED)' in visible(planner)
+                    print('Native baseline: exact retained observation fails both restore steps.', flush=True)
+                    return
+                cli('agent', 'prompt', planner, '/continuation')
+                until('registration visible in the native management menu', lambda: 'Return this session to supervision' in
+                      ' '.join(visible(planner).split()))
+                assert 'restore observation failed' not in visible(planner)
+                assert 'restore registration failed' not in visible(planner)
+                saved = json.loads(state_path.read_text())['workers']
+                assert list(saved) == [binding['workerId']]
+                for key in ('sessionId', 'sessionFile', 'paneId', 'lastStartNonce', 'paused'):
+                    assert saved[binding['workerId']][key] == binding[key], key
+                assert observation() == retained, 'restore must not rewrite history or clear the retained hold'
+                print('Native reload restored the same worker and exposed Return; retained hold and join nonce unchanged.', flush=True)
+                return
+
             if model.file_prerequisite:
                 join_supervision(planner)
                 until('manual worker confirmation', lambda: 'Start worker supervision?' in visible(planner))
@@ -1580,6 +1618,7 @@ if __name__ == '__main__':
     parser.add_argument('--enrollment-reply', choices=['lost', 'unstarted', 'restart', 'restart-unenrolled', 'restart-committed'], help='inject a delegated writer enrollment fault')
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
+    parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
     parser.add_argument('--command-picker', action='store_true', help='inspect the ordinary Pi slash autocomplete')
@@ -1631,6 +1670,7 @@ if __name__ == '__main__':
         model.file_prerequisite = args.file_prerequisite
         model.file_retry_sent = False
         model.delegate_model = args.delegate_model
+        model.reload_worker_join = args.reload_worker_join
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
         model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()

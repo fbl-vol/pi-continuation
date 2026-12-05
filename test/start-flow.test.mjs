@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { startFixture } from './fixtures/start-flow.mjs';
 import { atomicJson, readJson } from '../src/store.mjs';
-import { sendAction } from '../src/ipc.mjs';
+import { ownerServer, sendAction } from '../src/ipc.mjs';
 import { managedCheckpointText } from '../src/checkpoint.mjs';
 import { checkpointHash } from '../src/policy.mjs';
 
@@ -41,6 +41,56 @@ async function waitForReturn(f) {
   await f.workerStart();
   assert.ok(f.worker.continuation.captureStartCancellation(f.worker.ctx));
 }
+
+test('P1/P3 reload restores the exact worker after a v0.7.21 join failure left a stale parked report', async t => {
+  const f = await startFixture(t);
+  await start(f);
+  const id = f.workerId();
+  const binding = (await f.state()).workers[id];
+  const marker = f.worker.entries.find(e => e.customType === 'pi-continuation-worker');
+  delete marker.data.stateRoot; // v0.7.21 did not include this field.
+  f.worker.raw('/reload');
+  await f.worker.continuation.flushObservations();
+  const typing = await f.observation();
+  assert.equal(typing.holdReason, 'typing');
+  assert.ok(typing.parkedReport);
+  const path = join(f.root, `observation-${id}.json`);
+  // Old join failure advanced the version but left the parked typing evidence.
+  const retained = { ...typing, holdReason: 'restored', version: typing.version + 1, commandReport: undefined };
+  await atomicJson(path, retained);
+
+  await f.worker.emit('session_shutdown', { reason: 'reload' });
+  await f.worker.emit('session_start', { reason: 'reload' });
+  assert.equal(f.worker.continuation.registered, true, JSON.stringify(f.worker.notifications));
+  assert.equal(f.worker.continuation.hold, true, 'unknown local holds stay held');
+  assert.deepEqual((await f.state()).workers[id], binding);
+  assert.equal(f.worker.entries.filter(e => e.customType === 'pi-continuation-worker').length, 1);
+  assert.ok(!f.worker.notifications.some(([message]) => /restore (observation|registration) failed/.test(message)));
+  assert.deepEqual(f.worker.messages, []);
+});
+
+test('P1/P3 a lost reply after join commit preserves the user typing fence without another join', async t => {
+  let requests = 0;
+  const f = await startFixture(t, {
+    startOwnerServer: (root, token, handler) => ownerServer(root, token, async request => {
+      if (request.type !== 'worker-start') return handler(request);
+      requests++;
+      const joined = await handler(request);
+      assert.equal(joined.accepted, true);
+      f.worker.raw('/reload');
+      await f.worker.continuation.flushObservations();
+      return undefined; // Drop the reply after the commit on the actual IPC path.
+    }),
+  });
+  await start(f);
+  const id = f.workerId();
+  const record = await readJson(join(f.root, `worker-${id}.json`));
+  assert.equal((await f.state()).workers[id].lastStartNonce, record.start.nonce);
+  assert.equal(requests, 1);
+  assert.equal((await f.observation()).holdReason, 'typing');
+  assert.ok(f.worker.notifications.some(([message]) => message.startsWith('Worker supervision started;')));
+  assert.ok(!f.worker.notifications.some(([message]) => /start worker failed/.test(message)));
+});
 
 test('P3 a busy Return confirms up front and waits for settlement without confirming again', { timeout: 5000 }, async t => {
   const f = await startFixture(t);
