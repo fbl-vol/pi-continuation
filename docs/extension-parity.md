@@ -92,6 +92,9 @@ The operation durably claims a stable assignment key and exact task, creates onl
 a new unfocused Herdr pane, starts native Pi through ordinary extension loading,
 handshakes with that new extension, pins its exact native session/path and Herdr
 occupant, then joins the intended supervisor **before** native assignment dispatch.
+An explicit model request uses Pi's model catalog and native startup flag; the
+child must report the selected model or no task is sent. Omission preserves normal
+Pi startup selection. Model choice grants no extra authority or confirmation.
 It never discovers/enrolls existing panes, replaces a worker or creates/replaces a
 supervisor. As with blank worker start, native Pi owns journal materialization on
 its first real task; no synthetic journal/task is fabricated to obtain identity.
