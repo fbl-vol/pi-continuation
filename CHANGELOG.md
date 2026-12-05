@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.22] - 2026-12-05
+
+- Supervised delegation can request a specific Pi model. The new session verifies that model before accepting work; an unavailable model is not silently replaced with the default.
+- If a worker join commits but its reply is lost, the worker recognizes the saved registration without joining again. Reload restores affected existing registrations without replaying work or clearing unknown holds.
+
 ## [0.7.21] - 2026-12-04
 
 - A settled delegated result can be handed to its exact owner for review without pausing the worker or claiming the whole assignment is done. A genuine blocker still pauses the worker.
