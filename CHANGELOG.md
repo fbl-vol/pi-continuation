@@ -4,6 +4,8 @@
 
 - A settled delegated result can be handed to its exact owner for review without pausing the worker or claiming the whole assignment is done. A genuine blocker still pauses the worker.
 - Prompt holds identify the observed source and UI kind where available, without storing dialog content or clearing unknown approvals.
+- If a delegated enrollment reply is lost, Pi can reconcile the exact original child and continue before dispatch without starting another pane or repeating the task.
+- `/start-implementation` can recover a settled assignment with a missing writer and an unsent review selection. When the original owner is also absent, the original requester can restore that owner's saved session in the same Herdr tab. Independent pauses and uncertain effects remain held.
 
 ## [0.7.20] - 2026-12-04
 

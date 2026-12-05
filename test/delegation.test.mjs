@@ -11,7 +11,10 @@ import { startFixture } from './fixtures/start-flow.mjs';
 import { atomicJson, readJson } from '../src/store.mjs';
 import { ownerAlive, ownerServer, sendAction, workerEndpoint } from '../src/ipc.mjs';
 import { attentionContent } from '../src/attention.mjs';
-import { delegatedDisplayLabel, delegationInstructions, spawnDelegated } from '../src/delegation.mjs';
+import { activateRetainedOwnerResume, bindRetainedOwnerResume, delegatedDisplayLabel, delegatedStart, delegatedTicketAuthority, delegationInstructions,
+  prepareRetainedOwnerResume, prepareRetainedWriterTicket, recoverHeldEnrollment, resumedOwnerRegistration,
+  retainedAbsentOwnerCandidate, retainedWriterCandidate,
+  spawnDelegated, transferRetainedWriterClaim } from '../src/delegation.mjs';
 import { checkpointHash } from '../src/policy.mjs';
 import { defaultDeliveryPreferences, readAssignmentDeliveryPreferences,
   readDeliveryPreferences, saveDeliveryPreferences } from '../src/preferences.mjs';
@@ -2370,6 +2373,214 @@ test('owner chat keeps the pending question on clarification or synthetic input 
   assert.equal(writer.messages.length, 1);
 });
 
+for (const scenario of ['eligible', 'replacement ticket', 'transferred after lost write reply', 'foreign claim fence',
+  'busy', 'competing occupant', 'explicit pause', 'decision receipt', 'both roles absent', 'owner session relocated',
+  'unknown owner delivery', 'foreign requester']) {
+  test(`D17 retained writer preflight: ${scenario}`, async t => {
+    const { f, owner, ownerId, writer, writerId } = await decisionFixture(t, ['Correct the index.', 'Correct the label.'],
+      { historicalPanes: [] });
+    const agent = f.children[1].agent;
+    agent.agent_status = 'working';
+    await writer.emit('agent_start');
+    const text = 'fix the first only';
+    await owner.emit('input', { source: 'interactive', text });
+    await owner.emit('before_agent_start', { messageType: 'user', prompt: text });
+    await owner.emit('agent_start');
+    owner.assistant('Selection recorded.');
+    await owner.emit('agent_settled');
+    const wait = (await f.state()).ownerWaits[ownerId];
+    assert.equal(wait.queuedDecision.writerId, writerId);
+    await f.supervisorCommand('pause global');
+    if (scenario !== 'busy') {
+      agent.agent_status = 'done';
+      writer.assistant('Finished the earlier task.');
+      await writer.emit('agent_settled');
+    }
+    f.agents.splice(f.agents.indexOf(agent), 1);
+    if (scenario === 'competing occupant') f.agents.push({ ...agent, pane_id: 'w:competing' });
+    const state = await f.state();
+    state.paused = false; // model the active snapshot after fixture-only suspension
+    if (scenario === 'explicit pause') Object.assign(state.workers[writerId], { paused: true, reason: 'Explicit worker pause' });
+    if (scenario === 'decision receipt') await atomicJson(join(f.root, `receipt-${wait.id}.json`), { id: wait.id, status: 'accepted' });
+    const snapshot = async () => ({ agents: f.agents, panes: f.agents });
+    const readPane = async () => { throw Object.assign(new Error('Closed pane'), { code: 'pane_not_found' }); };
+    if (['both roles absent', 'owner session relocated', 'unknown owner delivery', 'foreign requester'].includes(scenario)) {
+      const launch = await readJson(join(f.root, `spawn-${state.workers[ownerId].delegationId}.json`));
+      const ownerAgent = f.children[0].agent;
+      f.agents.splice(f.agents.indexOf(ownerAgent), 1);
+      if (scenario === 'owner session relocated') f.agents.push({ ...ownerAgent, pane_id: 'w:relocated-owner' });
+      if (scenario === 'unknown owner delivery') {
+        state.notices.probe = { workerId: writerId, recipient: state.workers[writerId].recipient, status: 'uncertain' };
+      }
+      const requester = scenario === 'foreign requester' ? { ...launch.parent, sessionId: randomUUID() } : launch.parent;
+      const checkOwner = () => snapshot().then(live => retainedAbsentOwnerCandidate(f.root, requester, ownerId,
+        state, live, readPane, snapshot));
+      if (scenario === 'both roles absent') {
+        const candidate = await checkOwner();
+        assert.equal(candidate.launch.id, launch.id);
+        assert.equal(candidate.writer.workerId, writerId);
+        assert.equal(candidate.capture.answer, 'Fix finding 1 only:\nCorrect the index.');
+        const prepare = () => prepareRetainedOwnerResume(f.root, { checkout: candidate.grant.checkout,
+          grantId: candidate.grant.id, revalidate: checkOwner });
+        const ticket = await prepare();
+        const source = await readFile(candidate.owner.sessionFile);
+        assert.equal(ticket.sessionFile, candidate.owner.sessionFile);
+        assert.equal(ticket.ownerSessionId, candidate.owner.sessionId);
+        assert.equal(ticket.journalHash, createHash('sha256').update(source).digest('hex'));
+        assert.equal(ticket.captureId, candidate.capture.id);
+        assert.deepEqual(ticket.retainedClaim, candidate.retainedClaim);
+        assert.deepEqual(await prepare(), ticket);
+        await writeFile(candidate.owner.sessionFile, Buffer.concat([source, Buffer.from('\n')]));
+        await assert.rejects(prepare(), /saved journal changed/);
+        await writeFile(candidate.owner.sessionFile, source);
+        const resumePath = join(f.root, `owner-resume-${candidate.grant.id}.json`);
+        await atomicJson(resumePath, { ...ticket, status: 'split-requested' });
+        await assert.rejects(prepare(), /may already have started/);
+        const target = { ...ticket.source, paneId: 'w:resumed-owner', terminalId: 'resumed-owner-terminal' };
+        const resumedAgent = { ...ownerAgent, pane_id: target.paneId, terminal_id: target.terminalId };
+        await atomicJson(resumePath, { ...ticket, target, status: 'starting' });
+        f.agents.push(resumedAgent);
+        const pane = id => id === target.paneId ? { type: 'pane_info', pane: resumedAgent } : readPane();
+        let commits = 0;
+        const bind = (commit = async () => { commits++; }) =>
+          bindRetainedOwnerResume(f.root, candidate.grant.id, state, pane, snapshot, () => true, commit);
+        f.agents.push({ ...ownerAgent, pane_id: 'w:duplicate-owner' });
+        await assert.rejects(bind(), /only occupant/);
+        f.agents.pop();
+        await assert.rejects(bind(async () => { commits++; throw new Error('owner rebind commit reply lost'); }), /reply lost/);
+        assert.equal((await readJson(resumePath)).status, 'starting');
+        const bound = await bind();
+        assert.equal(commits, 1, 'reconcile the existing exact binding without rewriting it');
+        assert.equal(bound.paneId, target.paneId);
+        assert.equal(bound.sessionId, candidate.owner.sessionId);
+        assert.equal(bound.workerId, ownerId);
+        assert.equal(bound.paused, true);
+        assert.equal((await readJson(resumePath)).status, 'bound');
+        assert.equal((await readJson(join(f.root, `worker-${ownerId}.json`))).paneId, target.paneId);
+        assert.equal((await readJson(join(f.root, `coordinator-${candidate.grant.id}.json`))).paneId, target.paneId);
+        assert.deepEqual(state.ownerWaits[ownerId], wait);
+        assert.deepEqual(await readFile(candidate.owner.sessionFile), source);
+        assert.deepEqual(await bind(), bound);
+        assert.equal(await resumedOwnerRegistration(f.root, f.socketPath, target.paneId,
+          { id: bound.sessionId, file: bound.sessionFile }, { workerId: ownerId, paneId: ticket.source.paneId }), false,
+          'a journal in a new pane is not authority without the supervisor commit');
+        await atomicJson(join(f.root, 'supervisor.json'), state);
+        const session = { id: bound.sessionId, file: bound.sessionFile };
+        assert.equal(await resumedOwnerRegistration(f.root, f.socketPath, target.paneId, session,
+          { workerId: ownerId, paneId: ticket.source.paneId }), true);
+        assert.equal(await resumedOwnerRegistration(f.root, f.socketPath, target.paneId, session,
+          { id: bound.coordinatorId, paneId: ticket.source.paneId }), true);
+        assert.equal(await resumedOwnerRegistration(f.root, f.socketPath, target.paneId, session,
+          { workerId: ownerId, paneId: 'w:unknown' }), false);
+        const checkWriter = () => snapshot().then(live => retainedWriterCandidate(f.root, ownerId, state, live, pane, snapshot));
+        await assert.rejects(checkWriter(), /independent owner pause/);
+        const activate = () => snapshot().then(live => activateRetainedOwnerResume(f.root, candidate.grant.id,
+          state, live, () => true, async () => { commits++; }));
+        await assert.rejects(activate(), { code: 'ENOENT' });
+        await atomicJson(join(f.root, `owner-resume-ready-${ticket.id}.json`), {
+          id: ticket.id, ownerId, target, leaf: ticket.ownerLeaf });
+        bound.reason = 'Explicit worker pause';
+        await assert.rejects(activate(), /independent owner pause/);
+        assert.equal(bound.paused, true);
+        bound.reason = 'Owner session restoring';
+        assert.equal((await activate()).paused, false);
+        assert.equal(commits, 2);
+        const writerCandidate = await checkWriter();
+        assert.equal(writerCandidate.owner.paneId, target.paneId);
+        assert.equal(writerCandidate.attempt.parent.paneId, ticket.source.paneId);
+        assert.deepEqual(writerCandidate.capture, candidate.capture);
+      } else await assert.rejects(checkOwner(), /absence is unverified|authority or effects are unresolved|requester.*unverified/);
+      assert.deepEqual((await f.state()).ownerWaits[ownerId], wait);
+      assert.deepEqual(f.effects, ['split', 'start', 'task', 'split', 'start', 'task']);
+      return;
+    }
+    const check = transfer => snapshot().then(live => retainedWriterCandidate(f.root, ownerId, state, live, readPane, snapshot, transfer));
+    if (['eligible', 'replacement ticket', 'transferred after lost write reply', 'foreign claim fence'].includes(scenario)) {
+      const candidate = await check();
+      assert.equal(candidate.retainedClaim.id, candidate.attempt.id);
+      assert.equal(candidate.writer.workerId, writerId);
+      assert.equal(candidate.prior.outcome, 'completed');
+      assert.equal(candidate.capture.answer, 'Fix finding 1 only:\nCorrect the index.');
+      const checkout = candidate.grant.checkout;
+      const hash = createHash('sha256').update(checkout).digest('hex');
+      const claimPath = join(f.root, `delegation-writer-${hash}.json`);
+      const fencePath = join(f.root, `owner-launch-pending-${hash}.json`);
+      const intentPath = join(f.root, `writer-replacement-${wait.id}.json`);
+      const transfer = options => transferRetainedWriterClaim(f.root, {
+        ownerId, waitId: wait.id, checkout, revalidate: check, ...options });
+      if (scenario === 'replacement ticket') {
+        const intent = await transfer();
+        await assert.rejects(prepareRetainedWriterTicket(f.root, candidate, { ...intent, task: 'Different selection.' }),
+          /exact committed writer transfer/);
+        const ticket = await prepareRetainedWriterTicket(f.root, candidate, intent);
+        assert.equal(ticket.id, intent.to);
+        assert.equal(ticket.grantId, candidate.grant.id);
+        assert.equal(ticket.parentWorkerId, ownerId);
+        assert.deepEqual(ticket.authority, candidate.attempt.authority);
+        assert.deepEqual(ticket.parent, candidate.attempt.parent);
+        assert.equal(ticket.replacementWaitId, wait.id);
+        assert.match(ticket.task, /Fix finding 1 only:\nCorrect the index\./);
+        assert.doesNotMatch(ticket.task, /Correct the label/);
+        assert.deepEqual(await prepareRetainedWriterTicket(f.root, candidate, intent), ticket);
+        const ticketPath = join(f.root, `spawn-${ticket.id}.json`);
+        await atomicJson(ticketPath, { ...ticket, status: 'split-requested', paneRequested: true });
+        await assert.rejects(prepareRetainedWriterTicket(f.root, candidate, intent), /possible pane or task effect/);
+        const sessionFile = join(f.root, 'replacement.jsonl');
+        const child = { ...candidate.attempt.child, paneId: 'w:replacement', terminalId: 'replacement-terminal',
+          sessionId: randomUUID(), sessionFile, sessionValue: sessionFile };
+        const replacement = { ...ticket, child, status: 'enrolling', paneRequested: true };
+        const replacementAgent = { ...agent, pane_id: child.paneId, terminal_id: child.terminalId,
+          agent_session: { source: 'herdr:pi', agent: 'pi', kind: 'path', value: child.sessionFile } };
+        const registration = { ...child, start: { nonce: ticket.id }, delegationId: ticket.id };
+        f.agents.push(replacementAgent);
+        const enroll = () => snapshot().then(live => delegatedStart(f.root, ticket.id, registration, state, live));
+        await atomicJson(ticketPath, replacement);
+        assert.equal((await enroll()).id, ticket.id, 'the committed transfer authorizes only this replacement to enroll');
+        await atomicJson(ticketPath, { ...replacement, task: 'Different selection.' });
+        await assert.rejects(enroll(), /authorized selection/);
+        await atomicJson(ticketPath, replacement);
+        f.agents.push(agent);
+        await assert.rejects(enroll(), /absence is unverified/);
+        f.agents.pop();
+        const replacementWorkerId = randomUUID();
+        const dispatching = { ...replacement, status: 'dispatching', workerId: replacementWorkerId };
+        await atomicJson(ticketPath, dispatching);
+        const dispatchAuthority = () => snapshot().then(live => delegatedTicketAuthority(f.root, dispatching, state, live));
+        await assert.rejects(dispatchAuthority(), /exact enrolled worker/);
+        state.workers[replacementWorkerId] = { ...child, workerId: replacementWorkerId, route: child.workspaceId,
+          paused: false, lastStartNonce: replacement.id, delegationId: replacement.id };
+        assert.equal((await dispatchAuthority()).grant.id, candidate.grant.id);
+        await atomicJson(join(f.root, `receipt-${wait.id}.json`), { id: wait.id, status: 'accepted' });
+        await assert.rejects(dispatchAuthority(), /delivery may already have started/);
+      } else if (scenario === 'transferred after lost write reply') {
+        let writes = 0;
+        await assert.rejects(transfer({ writeClaim: async (path, value) => {
+          writes++;
+          await atomicJson(path, value);
+          throw new Error('transfer reply lost');
+        } }), /transfer reply lost/);
+        const intent = await readJson(intentPath);
+        assert.deepEqual(await readJson(claimPath), { id: intent.to, grantId: candidate.grant.id });
+        // Model re-entry with the old supervisor's exact retained launch fence.
+        await atomicJson(fencePath, { token: wait.id });
+        assert.deepEqual(await transfer({ writeClaim: () => assert.fail('must not transfer the claim twice') }), intent);
+        assert.equal(writes, 1);
+        await assert.rejects(readJson(fencePath), { code: 'ENOENT' });
+      } else if (scenario === 'foreign claim fence') {
+        const unrelated = { token: randomUUID() };
+        await atomicJson(fencePath, unrelated);
+        await assert.rejects(transfer(), /Unresolved owner launch/);
+        assert.deepEqual(await readJson(fencePath), unrelated);
+        assert.deepEqual(await readJson(claimPath), candidate.retainedClaim);
+        await assert.rejects(readJson(intentPath), { code: 'ENOENT' });
+      }
+    } else await assert.rejects(check(), /unverified|unresolved|already have started/);
+    assert.deepEqual((await f.state()).ownerWaits[ownerId], wait);
+    assert.deepEqual(f.effects, ['split', 'start', 'task', 'split', 'start', 'task']);
+    assert.deepEqual(writer.messages, []);
+  });
+}
+
 for (const scenario of ['settles', 'restarts', 'explicit pause']) test(`P3/P7 one owner chat selection waits for the exact busy writer (${scenario})`, async t => {
   const { f, owner, ownerId, writer, writerId } = await decisionFixture(t, ['Correct the index.', 'Correct the label.']);
   const wait = (await f.state()).ownerWaits[ownerId];
@@ -3329,7 +3540,92 @@ test('P3/P4 held supervised parent and revoked authority cannot subdelegate', as
   assert.equal(f.children.length, 1);
 });
 
-for (const boundary of ['enroll', 'assignment']) {
+for (const fault of ['committed', 'unstarted', 'unknown', 'interacted']) {
+  test(`D26 reconciles ${fault} enrollment on the original child without replaying dispatch`, async t => {
+    const f = await fixture(t);
+    await f.authorize();
+    const reference = f.worker.entries.find(e => e.customType === 'pi-continuation-delegation').data;
+    const requests = [];
+    const send = async (...args) => {
+      const { type } = args[1];
+      requests.push(type);
+      if (type === 'enroll') {
+        if (fault === 'committed') assert.equal((await sendAction(...args)).accepted, true);
+        if (fault === 'interacted') f.children[0].native.raw('unsubmitted input');
+        throw new Error('lost enrollment reply');
+      }
+      if (type === 'enroll-if-unstarted' && fault === 'unknown') throw new Error('lost conditional reply');
+      return sendAction(...args);
+    };
+    const spawn = spawnDelegated({ root: f.root, socketPath: f.socketPath, paneId: 'w:p1',
+      ctx: f.worker.ctx, reference, ...task, send });
+    const held = fault === 'unknown' || fault === 'interacted';
+    if (held) await assert.rejects(spawn, /held for inspection/);
+    else assert.equal((await spawn).status, 'dispatched');
+    const attempt = await f.attempt();
+    assert.deepEqual(requests, ['hello', 'enroll', ...(fault === 'committed' ? [] : ['enroll-if-unstarted']),
+      ...(held ? [] : ['assignment'])]);
+    assert.deepEqual(f.effects, ['split', 'start', ...(held ? [] : ['task'])]);
+    assert.equal(attempt.child.sessionId, f.children[0].native.id);
+    if (held) assert.equal(attempt.status, 'held');
+    else assert.equal((await readJson(join(f.root, `spawn-receipt-${attempt.id}.json`))).status, 'sent');
+  });
+}
+
+test('D26 retained enrollment has one recovery controller and keeps the original claim and child', async t => {
+  const f = await fixture(t);
+  await f.authorize();
+  const reference = f.worker.entries.find(e => e.customType === 'pi-continuation-delegation').data;
+  const send = (...args) => {
+    if (args[1].type.startsWith('enroll')) throw new Error('enrollment IPC unavailable');
+    return sendAction(...args);
+  };
+  await assert.rejects(spawnDelegated({ root: f.root, socketPath: f.socketPath, paneId: 'w:p1',
+    ctx: f.worker.ctx, reference, ...task, send }), /held for inspection/);
+  const held = await f.attempt();
+  assert.equal(held.heldBeforeDispatch, true);
+  const recover = (retainedBefore = Infinity) => recoverHeldEnrollment({ root: f.root, socketPath: f.socketPath, paneId: 'w:p1',
+    ctx: f.worker.ctx, id: held.id, eligible: () => true, retainedBefore });
+  assert.equal(await recover(Date.parse(held.at)), false, 'startup scan must not consume work created in its own lifecycle');
+  const results = await Promise.allSettled([recover(), recover()]);
+  assert.equal(results.filter(result => result.value === true).length, 1);
+  assert.equal(await recover(), false);
+  const completed = await f.attempt();
+  assert.deepEqual(completed.child, held.child);
+  assert.equal(completed.status, 'dispatched');
+  assert.deepEqual(f.effects, ['split', 'start', 'task']);
+});
+
+for (const blocker of ['legacy', 'receipt', 'revoked']) {
+  test(`D26 retained enrollment does not dispatch with ${blocker} evidence`, async t => {
+    const f = await fixture(t);
+    await f.authorize();
+    const reference = f.worker.entries.find(e => e.customType === 'pi-continuation-delegation').data;
+    await assert.rejects(spawnDelegated({ root: f.root, socketPath: f.socketPath, paneId: 'w:p1',
+      ctx: f.worker.ctx, reference, ...task, send: (...args) => {
+        if (args[1].type.startsWith('enroll')) throw new Error('enrollment IPC unavailable');
+        return sendAction(...args);
+      } }), /held for inspection/);
+    const held = await f.attempt();
+    if (blocker === 'legacy') {
+      delete held.heldBeforeDispatch;
+      await atomicJson(join(f.root, `spawn-${held.id}.json`), held);
+    } else if (blocker === 'receipt') {
+      await atomicJson(join(f.root, `spawn-receipt-${held.id}.json`), { id: held.id, status: 'accepted' });
+    } else {
+      await managementAction(f.worker, revokeDelegationAction);
+    }
+    const recovery = recoverHeldEnrollment({ root: f.root, socketPath: f.socketPath, paneId: 'w:p1',
+      ctx: f.worker.ctx, id: held.id, eligible: () => true });
+    if (blocker === 'legacy') assert.equal(await recovery, false);
+    else await assert.rejects(recovery, /before dispatch|revoked/);
+    assert.deepEqual(await f.attempt(), held);
+    assert.deepEqual(f.effects, ['split', 'start']);
+    assert.deepEqual((await f.state()).workers, {});
+  });
+}
+
+for (const boundary of ['assignment']) {
   test(`P5/P7 lost ${boundary} response never repeats an accepted effect and fences continuation`, async t => {
     const f = await fixture(t);
     await f.authorize();

@@ -13,6 +13,7 @@ import { diagnostics } from './diagnostics.mjs';
 import { snapshot, sameOccupant, isSettled } from './herdr.mjs';
 import { pinnedCheckpoint, coordinatorCandidate } from './bindings.mjs';
 import { checkpointHash, isReportNotice } from './policy.mjs';
+import { resumedOwnerRegistration } from './delegation.mjs';
 
 export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env.HERDR_PANE_ID,
   socketPath = process.env.HERDR_SOCKET_PATH, confirmOwner, decisionUI } = {}) {
@@ -225,21 +226,26 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     blockerWatcher.on('error', error => report('observe rollover blocker', error));
     void check();
   }
-  pi.on('session_start', async (_event, ctx) => {
+  const restoreRegistration = async ctx => {
     coordinator = undefined;
     if (ctx.mode !== 'tui' || process.env.HERDR_ENV !== '1' || !paneId) return;
     const entry = ctx.sessionManager.getBranch().filter(e => e.type === 'custom' &&
       e.customType === 'pi-continuation-coordinator').at(-1)?.data;
-    if (!entry || entry.sessionId !== currentSession(ctx).id || entry.paneId !== paneId) return;
+    const session = currentSession(ctx);
+    if (!entry || entry.sessionId !== session.id || (entry.paneId !== paneId &&
+        !await resumedOwnerRegistration(root, socketPath, paneId, session, entry).catch(() => false))) return;
     try {
       const record = await readJson(join(root, `coordinator-${entry.id}.json`));
-      if (record.sessionId !== entry.sessionId || record.sessionFile !== currentSession(ctx).file) return;
+      if (record.sessionId !== entry.sessionId || record.sessionFile !== session.file || record.paneId !== paneId) return;
       if (record.role === 'owner') await restoreReportMail(record, ctx);
       close = await listen(record, ctx);
       coordinator = record;
       watchRollover(ctx);
+      return true;
     } catch (error) { report('restore registration', error, ctx); }
-  });
+    return false;
+  };
+  pi.on('session_start', (_event, ctx) => restoreRegistration(ctx));
 
   async function reportCurrent(state, notice) {
     if (!isReportNotice(notice.kind)) return true;
@@ -556,7 +562,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     decisionUI?.setTaskQuestionShortcut(false);
     await close?.(); close = undefined;
   });
-  return { registerManual,
+  return { registerManual, restoreRegistration,
     manualRegistration(ctx, state) {
       if (coordinator || !ctx.isIdle()) return undefined;
       return { owner: !!mayRegisterOwner(state, currentSession(ctx)) };

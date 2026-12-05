@@ -43,7 +43,9 @@ class Model(BaseHTTPRequestHandler):
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
-        if self.server.file_prerequisite and attention:
+        if self.server.enrollment_reply in ('restart-unenrolled', 'restart-committed') and last['role'] == 'user' and 'Start fixture delegation now.' in last_json:
+            tool = ('continuation_spawn', dict(key='restart-writer', task=WRITER_TASK, role='writer'))
+        elif self.server.file_prerequisite and attention:
             text = last['content']
             if isinstance(text, list):
                 text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
@@ -124,12 +126,14 @@ class Model(BaseHTTPRequestHandler):
             try:
                 worker = json.loads(last['content'])['workerId']
             except (ValueError, KeyError, TypeError):
-                self.send_error(400, 'Unexpected fixture spawn result')
-                return
-            wait = dict(kind='user') if self.server.owner_decision else dict(kind='child', children=[worker])
-            if self.server.owner_chat:
-                wait['findings'] = ['Correct the synthetic index.', 'Correct the synthetic label.']
-            tool = ('continuation_owner_wait', wait)
+                if not (self.server.enrollment_reply or '').startswith('restart') or 'held for inspection' not in last_json:
+                    self.send_error(400, 'Unexpected fixture spawn result')
+                    return
+            else:
+                wait = dict(kind='user') if self.server.owner_decision else dict(kind='child', children=[worker])
+                if self.server.owner_chat:
+                    wait['findings'] = ['Correct the synthetic index.', 'Correct the synthetic label.']
+                tool = ('continuation_owner_wait', wait)
         # Keep the writer working while the owner settles; keep the existing
         # pre-response assertion of the exact owner startup receipt as well.
         gate = (self.server.allow_recovery if ((self.server.owner_decision or self.server.writer_task_question) and attention) or
@@ -137,6 +141,10 @@ class Model(BaseHTTPRequestHandler):
                 self.server.allow_writer if writer else self.server.allow_response)
         if not gate.wait(55):
             self.send_error(504)
+            return
+        if writer and self.server.absent_writer and not self.server.settled_absent_writer:
+            # The disposable writer is intentionally closed before this gate
+            # is released by teardown; there is no client left to answer.
             return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -227,6 +235,88 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
+    if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart:
+        hook = root/'continuation-fault.cjs'
+        hook.write_text(r'''const { Socket } = require('node:net');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const fs = require('node:fs/promises');
+const read = fs.readFile;
+let uncertain = false;
+fs.readFile = function (path, ...args) {
+  if (uncertain && String(path).endsWith('/supervisor.json')) {
+    uncertain = false;
+    return Promise.reject(Object.assign(new Error('Fixture supervisor snapshot unavailable'), { code: 'EIO' }));
+  }
+  return read.call(this, path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+const write = Socket.prototype.write;
+Socket.prototype.write = function (chunk, ...args) {
+  const ownerResume = process.env.FIXTURE_OWNER_RESUME_REPLY;
+  if (ownerResume && typeof chunk === 'string') {
+    const action = /^\{"type":"(prepare-owner-resume|bind-owner-resume|restore-owner-receivers|activate-owner-resume)",/.exec(chunk)?.[1];
+    if (action) {
+      writeFileSync(process.env.FIXTURE_ENROLLMENT_MARKER + '-owner-frames', action + '\n', { flag: 'a' });
+      if (ownerResume === 'unknown' && action === 'bind-owner-resume') return true;
+      if (ownerResume === 'lost') {
+        this.removeAllListeners('data');
+        this.on('data', () => {});
+      }
+    }
+  }
+  const replacementRestart = process.env.FIXTURE_REPLACEMENT_ENROLLMENT_RESTART;
+  if (replacementRestart && typeof chunk === 'string' && /^\{"type":"enroll(?:-if-unstarted)?",/.test(chunk)) {
+    const { id, type } = JSON.parse(chunk);
+    const ticket = JSON.parse(readFileSync(join(process.env.HOME, '.pi-continuation', `spawn-${id}.json`)));
+    const marker = process.env.FIXTURE_ENROLLMENT_MARKER;
+    if (ticket.replacementWaitId && !existsSync(marker + '-recover')) {
+      if (type === 'enroll') writeFileSync(marker, id, { flag: 'wx' });
+      if (replacementRestart !== 'committed') return true;
+      this.removeAllListeners('data');
+      this.on('data', data => {
+        if (JSON.parse(data).accepted) {
+          writeFileSync(marker + '-commit', id);
+          uncertain = true;
+        }
+      });
+      return write.call(this, chunk, ...args);
+    }
+  }
+  if (process.env.FIXTURE_ENROLLMENT_REPLY && typeof chunk === 'string' && /^\{"type":"enroll(?:-if-unstarted)?",/.test(chunk)) {
+    const { id, type } = JSON.parse(chunk);
+    const ticket = JSON.parse(readFileSync(join(process.env.HOME, '.pi-continuation', `spawn-${id}.json`)));
+    if (ticket.role === 'writer') {
+      const marker = process.env.FIXTURE_ENROLLMENT_MARKER;
+      if (process.env.FIXTURE_ENROLLMENT_REPLY.startsWith('restart')) {
+        if (existsSync(marker + '-recover')) return write.call(this, chunk, ...args);
+        if (type === 'enroll') writeFileSync(marker, id, { flag: 'wx' });
+        if (process.env.FIXTURE_ENROLLMENT_REPLY !== 'restart-committed') return true;
+        this.removeAllListeners('data');
+        this.on('data', data => {
+          if (JSON.parse(data).accepted) {
+            writeFileSync(marker + '-commit', id);
+            uncertain = true;
+          }
+        });
+        return write.call(this, chunk, ...args);
+      }
+      if (type !== 'enroll') return write.call(this, chunk, ...args);
+      try { writeFileSync(marker, id, { flag: 'wx' }); }
+      catch (error) { if (error.code === 'EEXIST') return write.call(this, chunk, ...args); throw error; }
+      if (process.env.FIXTURE_ENROLLMENT_REPLY === 'unstarted') return true;
+      // Let the exact child handle and commit enrollment; discard only its reply.
+      this.removeAllListeners('data');
+      this.on('data', () => {});
+    }
+  }
+  return write.call(this, chunk, ...args);
+};
+''')
+        env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_ENROLLMENT_REPLY=model.enrollment_reply or '',
+                   FIXTURE_OWNER_RESUME_REPLY=model.owner_resume_reply or '',
+                   FIXTURE_REPLACEMENT_ENROLLMENT_RESTART=model.replacement_enrollment_restart or '',
+                   FIXTURE_ENROLLMENT_MARKER=str(root/'enrollment-fault-id'))
     def cli(*args):
         proc = subprocess.run([herdr, *args], cwd=work, env=env, text=True, capture_output=True, timeout=40)
         if proc.returncode:
@@ -245,7 +335,7 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
     if automatic_rollover:
         (target/'example.txt').write_text('reviewed fixture text\n')
         subprocess.run(['git', 'add', 'example.txt'], cwd=target, env=env, check=True)
-    if worktree_choice or parallel_assignment or automatic_rollover:
+    if worktree_choice or parallel_assignment or automatic_rollover or model.settled_absent_writer:
         subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                         'commit', '-q', '--allow-empty', '-m', 'Native fixture base'], cwd=target, env=env, check=True)
     if automatic_rollover:
@@ -358,6 +448,10 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             if no_supervisor:
                 assert not state_path.exists()
             else:
+                checkpoint = work/'fixture-checkpoint.md'
+                checkpoint.write_text('Already-agreed fixture work, still paused.\n')
+                task = 'Initial pinned checkpoint fixture task. Reply with one sentence.'
+                model.allow_response.set()
                 management_action(supervisor, 'Start supervisor here')
                 until('supervisor confirmation', lambda: 'Start continuation supervisor?' in visible(supervisor))
                 cli('agent', 'send-keys', supervisor, 'enter')
@@ -395,6 +489,7 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     cli('agent', 'prompt', planner, text)
                     until('partial or unrelated user input completed', lambda:
                           observation()['outcome'] == 'completed' and observation()['stop'] != previous)
+                    cli('pane', 'send-text', supervisor, route)
                     assert json.loads(wait_path.read_text()) == waiting and not (work/'looked-up.txt').exists()
                 cli('agent', 'prompt', planner, 'Here are the two source scans: marriage.txt and burial.txt.')
                 if model.file_prerequisite == 'approval':
@@ -438,10 +533,6 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 print('Native read-only menu passed: Close restores only the parked stop; Escape remains held', flush=True)
                 return
             if pinned_checkpoint:
-                checkpoint = work/'fixture-checkpoint.md'
-                checkpoint.write_text('Already-agreed fixture work, still paused.\n')
-                task = 'Initial pinned checkpoint fixture task. Reply with one sentence.'
-                model.allow_response.set()
                 cli('agent', 'prompt', planner, '/continuation')
                 select_menu(planner, 'Register with an existing checkpoint')
                 until('checkpoint input', lambda: 'Enter the path to an existing checkpoint file' in visible(planner))
@@ -479,7 +570,6 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     cli('agent', 'send-keys', supervisor, 'enter')
                     until('workspace ID input', lambda: 'workspace ID' in visible(supervisor))
                     route = cli('agent', 'get', planner)['agent']['workspace_id']
-                    cli('pane', 'send-text', supervisor, route)
                     cli('agent', 'send-keys', supervisor, 'enter')
                     until('exact pinned worker confirmation', lambda: 'Register exact worker?' in visible(supervisor))
                     cli('agent', 'send-keys', supervisor, 'enter')
@@ -509,24 +599,71 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert binding['sessionId'] == record['sessionId'] and binding['sessionFile'] == record['sessionFile']
                 print('Native manual owner passed: registration and join separately confirmed for the same exact session', flush=True)
                 return
-            if manual_delegation:
+            if manual_delegation or model.enrollment_reply in ('restart-unenrolled', 'restart-committed'):
+                recovering = not manual_delegation
                 cli('agent', 'prompt', planner, '/continuation')
                 select_menu(planner, 'Authorize scoped delegation')
                 until('delegation role selector', lambda: 'Choose the maximum role' in visible(planner))
-                cli('agent', 'send-keys', planner, 'enter')
+                cli('agent', 'send-keys', planner, *(['down', 'enter'] if recovering else ['enter']))
                 until('delegation scope input', lambda: 'Enter the agreed assignment scope' in visible(planner))
-                scope = 'Review only the disposable fixture.'
+                role = 'writer' if recovering else 'read-only'
+                scope = WRITER_TASK if recovering else 'Review only the disposable fixture.'
                 cli('pane', 'send-text', planner, scope)
                 cli('pane', 'send-keys', planner, 'enter')
                 confirmation = until('delegation confirmation', lambda: text if
                                      'Authorize scoped supervised delegation?' in (text := visible(planner)) else None)
-                assert 'Role ceiling: read-only' in confirmation and scope in confirmation
+                assert f'Role ceiling: {role}' in confirmation and scope in confirmation
                 assert not list(state_dir.glob('delegation-*.json'))
                 cli('agent', 'send-keys', planner, 'enter')
-                path = until('confirmed read-only grant', lambda: next(state_dir.glob('delegation-*.json'), None))
+                path = until('confirmed manual grant', lambda: next(state_dir.glob('delegation-*.json'), None))
                 grant = json.loads(path.read_text())
-                assert grant['role'] == 'read-only' and grant['scope'] == scope and not grant['revoked']
+                assert grant['role'] == role and grant['scope'] == scope and not grant['revoked']
                 until('planner settled', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                if recovering:
+                    model.allow_response.set()
+                    cli('agent', 'prompt', planner, 'Start fixture delegation now.')
+                    marker = root/'enrollment-fault-id'
+                    spawn_id = until('original delegate attempt', lambda: marker.read_text() if marker.exists() else None)
+                    ticket_path = state_dir/f'spawn-{spawn_id}.json'
+                    receipt_path = state_dir/f'spawn-receipt-{spawn_id}.json'
+                    def ticket():
+                        return json.loads(ticket_path.read_text())
+                    held = until('original attempt durably held', lambda: value if (value := ticket())['status'] == 'held' else None, 40)
+                    panes.append(held['paneId'])
+                    assert held['heldBeforeDispatch'] and not receipt_path.exists()
+                    previous_workers = json.loads(state_path.read_text())['workers']
+                    if model.enrollment_reply == 'restart-committed':
+                        assert (root/'enrollment-fault-id-commit').read_text() == spawn_id
+                        assert len(previous_workers) == 1, previous_workers
+                        old_binding, = previous_workers.values()
+                        assert old_binding['lastStartNonce'] == spawn_id and not old_binding['paused']
+                    else:
+                        assert not previous_workers
+                    until('requester finished the original turn', lambda: ANSWER in visible(planner))
+                    (root/'enrollment-fault-id-recover').touch()
+                    # No new prompt or opt-in. Restart in the exact saved session.
+                    info = cli('pane', 'process-info', '--pane', planner)['process_info']
+                    processes = [proc for proc in info['foreground_processes'] if proc['pid'] != info['shell_pid']]
+                    assert len(processes) == 1, info
+                    os.kill(processes[0]['pid'], signal.SIGTERM)
+                    until('original requester shell returned', lambda: shell_alone(planner))
+                    cli('agent', 'start', 'resumed-fixture-planner', '--kind', 'pi', '--pane', planner,
+                        '--', '--session', held['parent']['sessionFile'])
+                    final = until('original attempt dispatched after requester restart',
+                                  lambda: value if (value := ticket())['status'] == 'dispatched' else None)
+                    assert final['id'] == held['id'] and final['child'] == held['child']
+                    if previous_workers:
+                        assert final['workerId'] == old_binding['workerId']
+                    assert json.loads(receipt_path.read_text())['status'] == 'sent'
+                    assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 1
+                    model.allow_writer.set()
+                    observation = state_dir/f"observation-{final['workerId']}.json"
+                    until('recovered delegate completed', lambda: json.loads(observation.read_text())['outcome'] == 'completed')
+                    entries = [json.loads(line) for line in Path(final['child']['sessionFile']).read_text().splitlines()]
+                    assert sum(WRITER_TASK in json.dumps(entry) and entry.get('message', {}).get('role') == 'user'
+                               for entry in entries) == 1
+                    print(f'Native D26: {model.enrollment_reply}, original child completed one task after requester process restart', flush=True)
+                    return
                 cli('agent', 'prompt', planner, '/continuation')
                 select_menu(planner, 'Revoke delegation')
                 until('same grant revoked', lambda: json.loads(path.read_text()) == {**grant, 'revoked': True})
@@ -700,6 +837,30 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             receipt = json.loads((state_dir/f"spawn-receipt-{attempt['id']}.json").read_text())
             assert receipt['status'] == 'sent', receipt
             model.allow_response.set()
+            if model.enrollment_reply == 'restart':
+                marker = root/'enrollment-fault-id'
+                id = until('original native writer enrollment attempt', lambda: marker.read_text() if marker.exists() else None)
+                original_path = state_dir/f'spawn-{id}.json'
+                def held_enrollment():
+                    ticket = json.loads(original_path.read_text())
+                    return ticket if ticket['status'] == 'held' else None
+                held = until('retained native writer enrollment', held_enrollment, 40)
+                assert held['heldBeforeDispatch'] and not (state_dir/f'spawn-receipt-{id}.json').exists()
+                owner_observation = state_dir/f"observation-{attempt['workerId']}.json"
+                until('original requester settles', lambda: json.loads(owner_observation.read_text())['outcome'] == 'completed')
+                (root/'enrollment-fault-id-recover').touch()
+                info = cli('pane', 'process-info', '--pane', owner['paneId'])['process_info']
+                pi_processes = [proc for proc in info['foreground_processes'] if proc['pid'] != info['shell_pid']]
+                assert len(pi_processes) == 1, info
+                os.kill(pi_processes[0]['pid'], signal.SIGTERM)
+                until('original owner shell returned', lambda: shell_alone(owner['paneId']))
+                cli('agent', 'start', 'resumed-fixture-owner', '--kind', 'pi', '--pane', owner['paneId'],
+                    '--', '--session', owner['sessionFile'])
+                until('restart preserves parent hold', lambda: 'Original delegate remains held' in visible(owner['paneId']))
+                assert json.loads(original_path.read_text()) == held
+                assert not (state_dir/f'spawn-receipt-{id}.json').exists()
+                print('Native D26: requester process restart preserved supervisor hold and original unassigned child', flush=True)
+                return
             writer_attempt = until('writer assignment dispatched', lambda: dispatched('writer'), 40)
             writer = writer_attempt['paneId']
             panes.append(writer)
@@ -715,6 +876,18 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
             until('owner turn settled', lambda: json.loads(observation_path.read_text())['outcome'] == 'completed')
             settled_owner = json.loads(state_path.read_text())['workers'][attempt['workerId']]
             assert not settled_owner['paused'], settled_owner
+            if model.enrollment_reply:
+                assert (root/'enrollment-fault-id').read_text() == writer_attempt['id']
+                assert writer_binding['lastStartNonce'] == writer_attempt['id']
+                assert len([p for p in state_dir.glob('spawn-*.json') if p.name.count('-') == 5]) == 2
+                model.allow_writer.set()
+                path = state_dir/f"observation-{writer_attempt['workerId']}.json"
+                until('recovered writer produced a completed report', lambda: json.loads(path.read_text())['outcome'] == 'completed')
+                journal = Path(writer_binding['sessionFile']).read_text().splitlines()
+                assert sum(WRITER_TASK in line and json.loads(line).get('message', {}).get('role') == 'user'
+                           for line in journal) == 1
+                print(f'Native D26: {model.enrollment_reply} enrollment recovered on the original writer, one assignment', flush=True)
+                return
             if model.writer_task_question:
                 owner_pane = owner['paneId']
                 cli('pane', 'send-text', owner_pane, 'Unsubmitted owner draft')
@@ -894,6 +1067,229 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     until('one selection saved while the writer is busy', lambda:
                           json.loads(state_path.read_text())['ownerWaits'][owner['workerId']].get('queuedDecision'))
                     assert not receipt_path.exists()
+                    if model.absent_writer:
+                        # Close only the disposable writer, after the real owner
+                        # turn submitted its selection but before any delivery.
+                        claims = list(state_dir.glob('delegation-writer-*.json'))
+                        assert len(claims) == 1
+                        claim = claims[0].read_bytes()
+                        selected = json.loads(state_path.read_text())['ownerWaits'][owner['workerId']]['queuedDecision']
+                        assert selected['writerId'] == writer_attempt['workerId']
+                        capture_path = state_dir/f"decision-input-{selected['captureId']}.json"
+                        capture = capture_path.read_bytes()
+                        assert json.loads(capture)['answer'] == 'Fix finding 1 only:\nCorrect the synthetic index.'
+                        intent_path = state_dir/f"intent-{wait['id']}.json"
+                        assert not intent_path.exists()
+                        if model.settled_absent_writer:
+                            # Establish the recovery starting state without a
+                            # race against delivery to the just-settled writer.
+                            management_action(supervisor, 'Pause global supervision')
+                            until('fixture pause confirmation', lambda: 'pause global?' in visible(supervisor))
+                            cli('agent', 'send-keys', supervisor, 'enter')
+                            until('fixture delivery suspended', lambda: json.loads(state_path.read_text())['paused'])
+                            model.allow_writer.set()
+                            until('old writer completed its prior task', lambda:
+                                  json.loads(writer_obs.read_text())['outcome'] == 'completed' and
+                                  cli('agent', 'get', writer)['agent']['agent_status'] in ('idle', 'done'))
+                            settled = json.loads(writer_obs.read_text())
+                            assert settled['stop'] and not settled['hold'] and not settled.get('bootstrapPending')
+                            assert settled['session']['id'] == writer_binding['sessionId']
+                            assert settled['finalReply'] == ANSWER
+                            assert not json.loads(state_path.read_text())['inflight'].get(writer_attempt['workerId'])
+                            assert json.loads((state_dir/f"spawn-receipt-{writer_attempt['id']}.json").read_text())['status'] == 'sent'
+                            assert not intent_path.exists() and not receipt_path.exists()
+                            checkpoint = Path(writer_binding['checkpoint'])
+                            checkpoint_before = checkpoint.read_bytes()
+                            original_tip = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=target, env=env)
+                        cli('pane', 'close', writer)
+                        until('writer absent from native pane and agent inventories', lambda:
+                              not any(p['pane_id'] == writer for p in cli('pane', 'list')['panes']) and
+                              not any(a.get('agent_session', {}).get('value') == writer_binding['sessionFile']
+                                      for a in cli('agent', 'list')['agents']))
+                        if model.owner_resume_paused:
+                            management_action(supervisor, 'Manual supervisor controls')
+                            select_menu(supervisor, 'Pause or activate a scope', first='Show supervisor status')
+                            select_menu(supervisor, 'Worker', first='Global')
+                            label = f"Owner · W123 · {owner['workerId']}"
+                            select_menu(supervisor, label, first=label)
+                            select_menu(supervisor, 'Pause', first='Pause')
+                            until('explicit owner pause confirmation', lambda: 'pause worker?' in visible(supervisor))
+                            cli('agent', 'send-keys', supervisor, 'enter')
+                            until('owner explicitly paused independently', lambda: json.loads(state_path.read_text())
+                                  ['workers'][owner['workerId']].get('reason') == 'Explicit worker pause')
+                        if model.absent_owner:
+                            # The planner remains available, but neither prior
+                            # assignment role may be resumed by its old pane.
+                            before_owner = json.loads(observation_path.read_text())
+                            assert before_owner['outcome'] == 'completed' and not before_owner['hold']
+                            cli('pane', 'close', owner['paneId'])
+                            until('owner session absent from native inventory', lambda:
+                                  not any(p['pane_id'] == owner['paneId'] for p in cli('pane', 'list')['panes']) and
+                                  not any(a.get('agent_session', {}).get('value') == owner['sessionFile']
+                                          for a in cli('agent', 'list')['agents']))
+                        if model.settled_absent_writer:
+                            management_action(supervisor, 'Start global supervision')
+                            until('fixture resume confirmation', lambda: 'Start continuation supervisor?' in visible(supervisor))
+                            cli('agent', 'send-keys', supervisor, 'enter')
+                            until('fixture delivery suspension ended', lambda: not json.loads(state_path.read_text())['paused'])
+                        if model.probe_owner_journal:
+                            source = Path(owner['sessionFile'])
+                            journal = source.read_bytes()
+                            restored = cli('pane', 'split', '--pane', planner, '--direction', 'down',
+                                           '--cwd', str(target), '--no-focus')['pane']['pane_id']
+                            panes.append(restored)
+                            until('replacement owner shell ready', lambda: shell_alone(restored))
+                            agent = cli('agent', 'start', 'resumed-fixture-owner', '--kind', 'pi', '--pane', restored,
+                                        '--', '--session', str(source))['agent']
+                            assert agent['pane_id'] == restored != owner['paneId']
+                            assert agent['agent_session']['value'] == str(source)
+                            assert sum(a.get('agent_session', {}).get('value') == str(source)
+                                       for a in cli('agent', 'list')['agents']) == 1
+                            current = json.loads(state_path.read_text())
+                            assert current['workers'][owner['workerId']]['paneId'] == owner['paneId']
+                            assert current['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                            assert source.read_bytes() == journal and capture_path.read_bytes() == capture
+                            assert claims[0].read_bytes() == claim and not receipt_path.exists()
+                            print('Native W018 probe: exact saved owner journal opens in a new pane without moving authority or replaying the selection', flush=True)
+                            return
+                        recovery_pane = planner if model.absent_owner else owner['paneId']
+                        cli('agent', 'prompt', recovery_pane, '/start-implementation')
+                        if model.replacement_enrollment_restart:
+                            marker = root/'enrollment-fault-id'
+                            replacement_id = until('exact replacement attempt', lambda: marker.read_text() if marker.exists() else None)
+                            path = state_dir/f'spawn-{replacement_id}.json'
+                            held = until('replacement enrollment held', lambda: ticket if
+                                         (ticket := json.loads(path.read_text()))['status'] == 'held' else None, 45)
+                            panes.append(held['paneId'])
+                            assert held['replacementWaitId'] == wait['id'] and held['heldBeforeDispatch']
+                            replacement_receipt = state_dir/f'spawn-receipt-{replacement_id}.json'
+                            assert not replacement_receipt.exists()
+                            original = json.loads(state_path.read_text())
+                            assert original['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                            enrolled = [binding for binding in original['workers'].values() if binding.get('delegationId') == replacement_id]
+                            if model.replacement_enrollment_restart == 'committed':
+                                assert (root/'enrollment-fault-id-commit').read_text() == replacement_id and len(enrolled) == 1
+                            else:
+                                assert not enrolled
+                            if model.replacement_enrollment_restart == 'explicit-pause':
+                                management_action(supervisor, 'Manual supervisor controls')
+                                select_menu(supervisor, 'Pause or activate a scope', first='Show supervisor status')
+                                select_menu(supervisor, 'Worker', first='Global')
+                                label = f"Owner · W123 · {owner['workerId']}"
+                                select_menu(supervisor, label, first=label)
+                                select_menu(supervisor, 'Pause', first='Pause')
+                                until('explicit owner pause confirmation', lambda: 'pause worker?' in visible(supervisor))
+                                cli('agent', 'send-keys', supervisor, 'enter')
+                                until('explicit owner paused before restart', lambda: json.loads(state_path.read_text())
+                                      ['workers'][owner['workerId']].get('reason') == 'Explicit worker pause')
+                            until('owner restart ready', lambda: cli('agent', 'get', recovery_pane)['agent']['agent_status'] in ('idle', 'done'))
+                            (root/'enrollment-fault-id-recover').touch()
+                            info = cli('pane', 'process-info', '--pane', recovery_pane)['process_info']
+                            process, = [proc for proc in info['foreground_processes'] if proc['pid'] != info['shell_pid']]
+                            os.kill(process['pid'], signal.SIGTERM)
+                            until('owner shell returned', lambda: shell_alone(recovery_pane))
+                            cli('agent', 'start', 'resumed-fixture-owner', '--kind', 'pi', '--pane', recovery_pane,
+                                '--', '--session', held['parent']['sessionFile'])
+                            if model.replacement_enrollment_restart == 'explicit-pause':
+                                until('recovery refused explicit pause', lambda: 'An independent owner pause remains in effect' in
+                                      ' '.join(visible(recovery_pane).split()))
+                                preserved = json.loads(state_path.read_text())
+                                assert preserved['workers'][owner['workerId']]['reason'] == 'Explicit worker pause'
+                                assert preserved['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                                assert json.loads(path.read_text()) == held and not replacement_receipt.exists()
+                                print('Native W018 replacement enrollment: explicit owner pause preserved', flush=True)
+                                return
+                            until('saved wait now follows the exact replacement', lambda:
+                                  json.loads(state_path.read_text())['ownerWaits'][owner['workerId']]['kind'] == 'child', 30)
+                            final = json.loads(path.read_text())
+                            assert final['status'] == 'dispatched' and final['child'] == held['child']
+                            assert json.loads(replacement_receipt.read_text())['status'] == 'sent'
+                            if enrolled:
+                                assert final['workerId'] == enrolled[0]['workerId']
+                            print(f'Native W018 replacement enrollment: {model.replacement_enrollment_restart}, resumed exact child after owner restart', flush=True)
+                        if model.owner_resume_paused:
+                            until('original owner pause refusal', lambda: 'An independent owner pause remains in effect' in
+                                  ' '.join(visible(recovery_pane).split()))
+                            preserved = json.loads(state_path.read_text())
+                            assert preserved['workers'][owner['workerId']]['reason'] == 'Explicit worker pause'
+                            assert preserved['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                            assert claims[0].read_bytes() == claim and not receipt_path.exists() and not intent_path.exists()
+                            assert not (state_dir/f"owner-resume-{owner['coordinatorId']}.json").exists()
+                            assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 2
+                            print('Native W018 pause control: explicit owner pause preserved, neither role started', flush=True)
+                            return
+                        if model.owner_resume_reply == 'unknown':
+                            until('unknown owner rebind is reported without replay', lambda:
+                                  'Resumed owner binding is unconfirmed; no request was resent' in
+                                  ' '.join(visible(recovery_pane).split()), 45)
+                            current = json.loads(state_path.read_text())
+                            resume_path = state_dir/f"owner-resume-{owner['coordinatorId']}.json"
+                            resume = json.loads(resume_path.read_text())
+                            assert resume['status'] == 'starting' and resume['target']['paneId'] != owner['paneId']
+                            panes.append(resume['target']['paneId'])
+                            assert current['workers'][owner['workerId']]['paneId'] == owner['paneId']
+                            assert current['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                            assert claims[0].read_bytes() == claim and not receipt_path.exists() and not intent_path.exists()
+                            assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 2
+                            frames = (root/'enrollment-fault-id-owner-frames').read_text().splitlines()
+                            assert frames == ['prepare-owner-resume', 'bind-owner-resume'], frames
+                            print('Native W018 interruption: unproved rebind stayed held; original claim and choice unchanged', flush=True)
+                            return
+                        if model.expect_writer_recovery:
+                            result_text = ('Original owner session restored and its saved review selection delivered' if model.absent_owner
+                                           else 'Original assignment resumed in a replacement writer')
+                            until('same assignment replacement confirmed', lambda:
+                                  result_text in ' '.join(visible(recovery_pane).split()), 50)
+                            current = json.loads(state_path.read_text())
+                            wait_after = current['ownerWaits'][owner['workerId']]
+                            replacement, = wait_after['children']
+                            binding = current['workers'][replacement]
+                            panes.append(binding['paneId'])
+                            assert binding['recipient']['id'] == owner['coordinatorId'] and binding['cwd'] == str(target)
+                            assert current['retiredWorkers'][writer_attempt['workerId']]['retiredBy'] == binding['delegationId']
+                            current_owner = current['workers'][owner['workerId']]
+                            assert current_owner['sessionId'] == owner['sessionId'] and not current_owner['paused']
+                            if model.absent_owner:
+                                assert current_owner['paneId'] != owner['paneId'] and current_owner['sessionFile'] == owner['sessionFile']
+                                panes.append(current_owner['paneId'])
+                            assert not current['closedAssignments'] and not intent_path.exists() and not receipt_path.exists()
+                            assert capture_path.read_bytes() == capture
+                            assert json.loads(claims[0].read_text()) == dict(id=binding['delegationId'], grantId=attempt['grantId'])
+                            assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=target, env=env) == original_tip
+                            assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 3
+                            entries = [json.loads(line) for line in Path(binding['sessionFile']).read_text().splitlines()]
+                            tasks = [json.dumps(entry) for entry in entries if entry.get('message', {}).get('role') == 'user']
+                            assert sum('Correct the synthetic index.' in task for task in tasks) == 1
+                            assert all('Correct the synthetic label.' not in task for task in tasks)
+                            if model.owner_resume_reply == 'lost':
+                                frames = (root/'enrollment-fault-id-owner-frames').read_text().splitlines()
+                                assert frames == ['prepare-owner-resume', 'bind-owner-resume',
+                                                  'restore-owner-receivers', 'activate-owner-resume'], frames
+                                print('Native W018 interruption: four lost replies reconciled without resending any request', flush=True)
+                            owner_result = 'same saved owner in a new pane' if model.absent_owner else 'original live owner'
+                            print(f'Native W018 recovery: {owner_result}, transferred claim, one writer replacement, selected finding once', flush=True)
+                            return
+                        until('existing launch path refuses retained recovery', lambda:
+                              any(text in ' '.join(visible(recovery_pane).split()) for text in
+                                  ('No single agreed assignment found', 'Original writer settlement, start receipt or exact absence is unverified')))
+                        state = json.loads(state_path.read_text())
+                        assert state['ownerWaits'][owner['workerId']]['queuedDecision'] == selected
+                        assert writer_attempt['workerId'] in state['workers'] and not state['closedAssignments']
+                        assert claims[0].read_bytes() == claim and capture_path.read_bytes() == capture
+                        assert not intent_path.exists() and not receipt_path.exists()
+                        assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 2
+                        if model.settled_absent_writer:
+                            assert json.loads(writer_obs.read_text()) == settled
+                            assert checkpoint.read_bytes() == checkpoint_before
+                            assert not state['inflight'].get(writer_attempt['workerId'])
+                            assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=target, env=env) == original_tip
+                        phase = 'settled' if model.settled_absent_writer else 'busy'
+                        if model.absent_owner:
+                            assert json.loads(observation_path.read_text()) == before_owner
+                            assert state['workers'][owner['workerId']]['sessionId'] == owner['sessionId']
+                        vanished = f'owner and {phase} writer' if model.absent_owner else f'{phase} writer'
+                        print(f'Native W018 baseline: missing {vanished}, retained claim and unsent selected finding; no same-assignment recovery', flush=True)
+                        return
                 model.allow_writer.set()
                 until('existing writer settled', lambda: json.loads(writer_obs.read_text())['outcome'] == 'completed')
                 until('exact writer idle', lambda: cli('agent', 'get', writer)['agent']['agent_status'] in ('idle', 'done'))
@@ -1151,6 +1547,7 @@ if __name__ == '__main__':
     parser.add_argument('--no-supervisor', action='store_true', help='bootstrap a new supervisor in the same invocation')
     parser.add_argument('--restart-supervisor', action='store_true', help='replace a gracefully stopped supervisor from retained state')
     parser.add_argument('--delivery-preferences', action='store_true', help='inspect native delivery menu and cancel')
+    parser.add_argument('--enrollment-reply', choices=['lost', 'unstarted', 'restart', 'restart-unenrolled', 'restart-committed'], help='inject a delegated writer enrollment fault')
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
@@ -1161,6 +1558,15 @@ if __name__ == '__main__':
     parser.add_argument('--owner-decision', action='store_true', help='submit a single decision in the exact owner pane')
     parser.add_argument('--owner-decision-negative', action='store_true', help='verify native pause and Escape refusal')
     parser.add_argument('--owner-chat', action='store_true', help='clarify, then select one finding via ordinary owner chat')
+    parser.add_argument('--replacement-enrollment-restart', choices=['unstarted', 'committed', 'explicit-pause'],
+                        help='restart the original owner after pre-dispatch replacement enrollment interruption')
+    parser.add_argument('--owner-resume-paused', action='store_true', help='verify absent-owner recovery preserves an explicit pause')
+    parser.add_argument('--owner-resume-reply', choices=['lost', 'unknown'], help='inject owner recovery reply loss or unresolved rebind')
+    parser.add_argument('--probe-owner-journal', action='store_true', help='verify native resume of the exact absent owner journal')
+    parser.add_argument('--absent-owner', action='store_true', help='reproduce both original assignment sessions absent')
+    parser.add_argument('--expect-writer-recovery', action='store_true', help='verify the settled same-assignment writer replacement')
+    parser.add_argument('--settled-absent-writer', action='store_true', help='reproduce writer disappearance after verified prior completion')
+    parser.add_argument('--absent-writer', action='store_true', help='reproduce a retained writer claim and selection after writer disappearance')
     parser.add_argument('--busy-writer-decision', action='store_true', help='submit one numbered finding while the exact writer is busy')
     parser.add_argument('--writer-task-question', action='store_true', help='answer a writer task question in the native owner popup')
     parser.add_argument('--writer-task-question-paused', action='store_true', help='verify an independent pause stops a picked task answer')
@@ -1176,6 +1582,21 @@ if __name__ == '__main__':
             ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         model.allow_response = threading.Event()
         model.allow_writer = threading.Event()
+        model.enrollment_reply = args.enrollment_reply
+        model.replacement_enrollment_restart = args.replacement_enrollment_restart
+        model.owner_resume_paused = args.owner_resume_paused
+        model.owner_resume_reply = args.owner_resume_reply
+        model.expect_writer_recovery = (args.expect_writer_recovery or model.owner_resume_reply == 'lost'
+                                        or bool(model.replacement_enrollment_restart))
+        model.probe_owner_journal = args.probe_owner_journal
+        model.absent_owner = (args.absent_owner or model.probe_owner_journal or model.owner_resume_paused
+                              or bool(model.owner_resume_reply))
+        model.settled_absent_writer = (args.settled_absent_writer or model.expect_writer_recovery or model.absent_owner
+                                     or model.replacement_enrollment_restart)
+        model.absent_writer = args.absent_writer or model.settled_absent_writer
+        if model.absent_writer:
+            args.busy_writer_decision = True
+            args.owner_decision = True
         model.file_prerequisite = args.file_prerequisite
         model.file_retry_sent = False
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused

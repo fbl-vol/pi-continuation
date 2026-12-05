@@ -12,9 +12,11 @@ import { sendAction, ownerAlive, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
   ownerRolloverBlocker, selectedReviewFinding, validReviewFindings, validTaskQuestion, matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics, observationOperations, workerStartRefusal } from './diagnostics.mjs';
-import { abandonLaunchApproval, abandonLaunchAssignment, archiveLaunchNotices, closeLaunchAssignment,
-  endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, recordAssignmentOutcome, spawnPath,
-  startRetainedAssignment, supervisorPendingPath, supervisorStartPath, withSupervisorStartupFence } from './delegation.mjs';
+import { abandonLaunchApproval, abandonLaunchAssignment, activateReplacementEnrollment, activateRetainedOwnerResume, archiveLaunchNotices,
+  bindRetainedOwnerResume, closeLaunchAssignment,
+  endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, finishRetainedWriterReplacement, prepareRetainedOwnerResume,
+  prepareRetainedWriterTicket, recordAssignmentOutcome, retainedAbsentOwnerCandidate, retainedWriterCandidate, spawnPath, startRetainedAssignment, supervisorPendingPath,
+  supervisorStartPath, transferRetainedWriterClaim, withSupervisorStartupFence } from './delegation.mjs';
 import { attentionContent } from './attention.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
@@ -177,8 +179,18 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           await checkpointPath(id);
           if (binding.delegationId) {
             const spawn = await readJson(spawnPath(root, binding.delegationId));
-            if (spawn.status === 'held' || (spawn.status !== 'dispatched' && (await readObservation(root, id)).stop))
-              reason = 'Delegated startup/task delivery requires inspection';
+            if (spawn.status !== 'dispatched') {
+              const observed = await readObservation(root, id);
+              // A pre-dispatch enrollment hold is not a worker pause: there
+              // is no assigned stop to continue. Keep all existing pauses
+              // and let the original requester reconcile the exact attempt.
+              const enrollmentOnly = spawn.status === 'held' && spawn.heldBeforeDispatch === true && !spawn.workerId &&
+                binding.lastStartNonce === spawn.id && spawn.child?.sessionId === binding.sessionId &&
+                spawn.child?.sessionFile === binding.sessionFile && spawn.child?.paneId === binding.paneId &&
+                !observed.stop && !observed.hold && !observed.bootstrapPending;
+              if ((spawn.status === 'held' && !enrollmentOnly) || observed.stop)
+                reason = 'Delegated startup/task delivery requires inspection';
+            }
           }
           if (!reason) {
             const persisted = await checkWorkerHandoff(root, id, binding);
@@ -1052,6 +1064,89 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     return { accepted: true, ownerToken: state.ownerToken };
   });
 
+  const acceptOwnerResume = request => queue(async () => {
+    const version = inputVersion;
+    const stillCurrent = () => active() && subscriptionLive && !state.paused && !promptActive && state.acceptStarts &&
+      version === inputVersion && request.ownerToken === state.ownerToken;
+    if (!uuid(request.grantId) || !stillCurrent()) return { accepted: false, message: 'Original supervisor is not available' };
+    const readLive = () => snapshot(socketPath);
+    const readPane = id => herdrRequest(socketPath, 'pane.get', { pane_id: id });
+    try {
+      if (request.type === 'prepare-owner-resume') {
+        const grant = await readJson(join(root, `delegation-${request.grantId}.json`));
+        const revalidate = async () => {
+          const candidate = await retainedAbsentOwnerCandidate(root, request.requester, request.ownerId, state,
+            await readLive(), readPane, readLive);
+          if (!stillCurrent()) throw new Error('Supervisor changed before restoring the owner');
+          return candidate;
+        };
+        const ticket = await prepareRetainedOwnerResume(root, { checkout: grant.checkout, grantId: grant.id, revalidate });
+        return { accepted: true, id: ticket.id };
+      }
+      const intent = await readJson(join(root, `owner-resume-${request.grantId}.json`));
+      if (request.id !== intent.id || !isDeepStrictEqual(request.requester, intent.requester))
+        return { accepted: false, message: 'The exact original recovery requester changed' };
+      const live = await readLive();
+      if (!sameOccupant(live.agents.find(agent => agent.pane_id === intent.requester.paneId), intent.requester))
+        return { accepted: false, message: 'The original recovery requester is unavailable' };
+      const binding = request.type === 'bind-owner-resume' ?
+        await bindRetainedOwnerResume(root, request.grantId, state, readPane, readLive, stillCurrent, commit) :
+        await activateRetainedOwnerResume(root, request.grantId, state, live, stillCurrent, commit);
+      return { accepted: true, id: intent.id, workerId: binding.workerId };
+    } catch (error) {
+      return { accepted: false, message: error.code ? 'Original owner recovery evidence is unavailable' : error.message };
+    }
+  });
+
+  const acceptWriterReplacement = request => queue(async () => {
+    const version = inputVersion;
+    const stillCurrent = () => active() && subscriptionLive && !state.paused && !promptActive && state.acceptStarts &&
+      version === inputVersion && request.ownerToken === state.ownerToken;
+    const owner = state.workers[request.ownerId];
+    if (!uuid(request.ownerId) || !owner || owner.role !== 'owner' || request.sessionId !== owner.sessionId ||
+        request.sessionFile !== owner.sessionFile || request.paneId !== owner.paneId || !stillCurrent())
+      return { accepted: false, message: 'Original owner or supervisor is not available for replacement' };
+    const readLive = () => snapshot(socketPath);
+    try {
+      if (request.type === 'activate-replacement-enrollment') {
+        if (!uuid(request.id)) return { accepted: false };
+        const ticket = await readJson(spawnPath(root, request.id));
+        if (ticket.id !== request.id || ticket.parentWorkerId !== owner.workerId) return { accepted: false };
+        await activateReplacementEnrollment(root, ticket, state, await readLive(), stillCurrent, commit);
+        return { accepted: true };
+      }
+      if (request.type === 'finish-writer-replacement') {
+        if (!uuid(request.id)) return { accepted: false };
+        return { accepted: true, workerId: await finishRetainedWriterReplacement(root, owner.workerId,
+          request.id, state, await readLive(), commit) };
+      }
+      if (!uuid(request.waitId) || state.ownerWaits[owner.workerId]?.id !== request.waitId)
+        return { accepted: false, message: 'The original saved review selection changed' };
+      let candidate;
+      const revalidate = async transfer => {
+        let prepared;
+        if (uuid(transfer?.to)) {
+          try { prepared = await readJson(spawnPath(root, transfer.to)); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+          if (prepared && (prepared.status !== 'prepared' || prepared.paneRequested ||
+              prepared.paneId || prepared.child || prepared.replacementWaitId !== request.waitId))
+            throw new Error('Replacement already has a possible pane or task effect');
+        }
+        candidate = await retainedWriterCandidate(root, owner.workerId, state, await readLive(),
+          id => herdrRequest(socketPath, 'pane.get', { pane_id: id }), readLive, transfer, prepared);
+        if (!stillCurrent()) throw new Error('Supervisor changed before writer replacement');
+        return candidate;
+      };
+      const grant = await readJson(join(root, `delegation-${owner.coordinatorId}.json`));
+      const intent = await transferRetainedWriterClaim(root, { ownerId: owner.workerId, waitId: request.waitId,
+        checkout: grant.checkout, revalidate });
+      const ticket = await prepareRetainedWriterTicket(root, candidate, intent);
+      return { accepted: true, id: ticket.id };
+    } catch (error) {
+      return { accepted: false, message: error.code ? 'Original writer replacement evidence is unavailable' : error.message };
+    }
+  });
+
   const acceptLaunchClose = request => queue(async () => {
     const version = inputVersion;
     const stillCurrent = () => active() && subscriptionLive && !state.paused && !promptActive &&
@@ -1159,6 +1254,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
               request?.type === 'launch-archive' ? acceptLaunchArchive(request) :
               request?.type === 'launch-abandon-assignment' ? acceptLaunchAbandonAssignment(request) :
               request?.type === 'launch-abandon' ? acceptLaunchAbandon(request) :
+              ['prepare-owner-resume', 'bind-owner-resume', 'activate-owner-resume'].includes(request?.type) ? acceptOwnerResume(request) :
+              ['prepare-writer-replacement', 'activate-replacement-enrollment', 'finish-writer-replacement'].includes(request?.type) ? acceptWriterReplacement(request) :
               request?.type === 'launch-close' ? acceptLaunchClose(request) :
               request?.type === 'reviewer-recovery-health' ? { healthy: active() && subscriptionLive &&
                 !promptActive && !persistenceFailed && state.acceptStarts && !state.paused &&
