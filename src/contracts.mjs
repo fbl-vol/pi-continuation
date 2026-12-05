@@ -310,9 +310,16 @@ export function decodeObservation(record) {
   if (record.parkedReport !== undefined) {
     const parked = record.parkedReport;
     if (version !== 1 || !object(parked) || parked.parkedReport !== undefined ||
-        parked.schemaVersion !== SCHEMA_VERSION || parked.outcome !== 'approval' || parked.hold !== true ||
-        parked.version !== record.version || !['typing', 'interruption'].includes(record.holdReason)) invalid();
+        parked.schemaVersion !== SCHEMA_VERSION || parked.outcome !== 'approval' || parked.hold !== true) invalid();
     decodeObservation(parked);
+    // Older join failures advanced the hold but left the preceding typing
+    // report attached. Restore the hold, not the superseded report or its stop.
+    if (record.hold === true && record.holdReason === 'restored' && record.outcome === 'unknown' &&
+        record.stop === null && parked.version === record.version - 1 &&
+        parked.session.id === record.session.id && parked.session.file === record.session.file) {
+      record = { ...record };
+      delete record.parkedReport;
+    } else if (parked.version !== record.version || !['typing', 'interruption'].includes(record.holdReason)) invalid();
   }
   if (record.commandReport !== undefined) {
     const original = record.commandReport;

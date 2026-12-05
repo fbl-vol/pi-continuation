@@ -1700,8 +1700,10 @@ for (const fault of ['none', 'before closeout commit', 'lost receipt acknowledge
       await owner.emit('agent_settled', { aborted });
     };
     const waitForState = async (predicate, explanation) => {
-      // Rollover does Git, IPC and durable writes on the hosted runner.
-      const deadline = performance.now() + 8000;
+      // Automatic rollover can await two 15-second IPC calls plus run receipts
+      // and durable writes. The hosted fixture must allow that same window.
+      const started = performance.now();
+      const deadline = started + 45000;
       let current = await f.state();
       while (!predicate(current) && performance.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 10));
@@ -1713,6 +1715,8 @@ for (const fault of ['none', 'before closeout commit', 'lost receipt acknowledge
           blocker: current.assignmentOutcomes[oldGrant]?.blocker };
         assert.fail(`${explanation}; last observed: ${JSON.stringify(progress)}`);
       }
+      const elapsed = Math.round(performance.now() - started);
+      if (elapsed > 8000) t.diagnostic(`Rollover reached the expected state after ${elapsed} ms`);
     };
     await settleOutcome({ ...outcome, revision: 'f'.repeat(40) });
     assert.equal((await f.state()).assignmentOutcomes[oldGrant], undefined);

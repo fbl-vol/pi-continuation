@@ -121,7 +121,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       holdReason: owner.managedInput && hold ? holdReason ?? 'restored' : undefined,
       holdError: hold ? holdError : undefined,
       holdPrompt: hold && holdReason === 'prompt' ? holdPrompt : undefined,
-      parkedReport: owner.managedInput ? parkedReport : undefined,
+      parkedReport: owner.managedInput && ['typing', 'interruption'].includes(holdReason) &&
+        parkedReport?.version === stopVersion ? parkedReport : undefined,
       commandReport: owner.managedInput && holdReason === 'typing' ? commandReport : undefined,
       ...(promptScope ? { promptScope: promptScope.snapshot() } : {}) };
     let checkpoint;
@@ -138,7 +139,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         holdReason = 'error';
         holdError = { kind: 'checkpoint', at: new Date().toISOString() };
         await atomicJson(`${root}/observation-${owner.workerId}.json`, {
-          ...saved, outcome: 'error', stop: null, hold: true, holdReason: 'error', holdError, holdPrompt: undefined, parkedReport: undefined,
+          ...saved, outcome: 'error', stop: null, hold: true, holdReason: 'error', holdError,
+          holdPrompt: undefined, parkedReport: undefined, commandReport: undefined,
           ...(checkpoint !== undefined && saved.outcome === 'completed' && !saved.hold &&
             saved.stop && saved.finalReply ?
             { checkpointRecovery: { report: saved, hash: checkpointHash(checkpoint) } } : {}),
@@ -156,7 +158,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     return pendingWrite;
   };
   const recoverCheckpoint = async (prior, ctx, restoringFromShutdown) => {
-    const recovery = prior.checkpointRecovery;
+    const recovery = prior?.checkpointRecovery;
     if (!recovery || prior.holdError?.kind !== 'checkpoint' || !ctx.isIdle() || prompts.blocked ||
         !(prior.version === stopVersion || (restoringFromShutdown && prior.version === stopVersion - 1))) return;
     const session = currentSession(ctx);
@@ -294,7 +296,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     stopTerminalInput?.();
     stopTerminalInput = undefined;
     worker = undefined;
-    holdReason = undefined; holdError = undefined; holdPrompt = undefined; parkedReport = undefined; lastObserved = undefined;
+    holdReason = undefined; holdError = undefined; holdPrompt = undefined; lastObserved = undefined;
+    parkedReport = commandReport = commandLeaf = undefined;
     prompts?.dispose(); prompts = undefined; promptUI = undefined;
     if (ctx.mode !== 'tui' || !socketPath || !paneId || process.env.HERDR_ENV !== '1') return;
     try { promptsFor(ctx); }
@@ -305,7 +308,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     const entries = ctx.sessionManager.getBranch().filter(e => e.type === 'custom' &&
       e.customType === 'pi-continuation-worker');
     const binding = entries.at(-1)?.data;
-    if (!binding || binding.sessionId !== session.id || (binding.paneId !== paneId &&
+    if (!binding || !isId(binding.workerId) || (binding.stateRoot !== undefined && binding.stateRoot !== root) ||
+        binding.sessionId !== session.id || (binding.paneId !== paneId &&
         !await resumedOwnerRegistration(root, socketPath, paneId, session, binding).catch(() => false))) return;
     if (!await launchGuard()) {
       ctx.ui.notify('Continuation worker disabled: start Pi with -e <extension file> as its first option', 'error');
@@ -332,7 +336,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           lastObserved = prior;
           if (Number.isSafeInteger(prior.version) && prior.version >= 0)
             stopVersion = Math.max(stopVersion, prior.version);
-        } catch (error) { hold = true; report('restore observation', error, ctx); }
+        } catch (error) {
+          hold = true; holdReason = 'restored';
+          report('restore observation', error, ctx);
+        }
         const recovered = !promptInterrupted && await recoverCheckpoint(lastObserved, ctx, restoringFromShutdown);
         if (promptInterrupted) {
           // Before worker assignment the guard has no observation to update.
@@ -536,7 +543,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           return;
         }
         pi.appendEntry('pi-continuation-worker', { workerId: record.workerId,
-          sessionId: record.sessionId, paneId });
+          sessionId: record.sessionId, paneId, stateRoot: root });
         // appendEntry is synchronous but may invoke other extensions. Its effects
         // cannot confer permission if an approval hold started in the meantime.
         if (!ready(false)) {
@@ -668,13 +675,17 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
       // Do not create a new registration to escape a disabled committed binding.
       for (const entry of entries.filter(entry => entry.type === 'custom' &&
         entry.customType === 'pi-continuation-worker' && entry.data?.sessionId === session.id)) {
-        if (entry.data.stateRoot !== root || !isId(entry.data.workerId)) {
+        const { stateRoot, workerId } = entry.data;
+        if ((stateRoot !== undefined && stateRoot !== root) || !isId(workerId)) {
           ctx.ui.notify('This session has another or unknown registration owner; inspect before start', 'warning'); return;
         }
         try {
-          await access(`${root}/ready-${entry.data.workerId}.json`);
+          await access(`${root}/ready-${workerId}.json`);
           ctx.ui.notify('This session has an inactive registration; inspect and reload before start', 'warning'); return;
         } catch (error) { if (error.code !== 'ENOENT') { report('inspect registration', error, ctx); return; } }
+        if (stateRoot === undefined) {
+          ctx.ui.notify('This session has another or unknown registration owner; inspect before start', 'warning'); return;
+        }
       }
       await registerWorker('', ctx, true, delegated, request ?
         () => epoch === startEpoch && ctx.isIdle() : stillEligible, { ownerEntry: coordinatorEntry, confirmed: !!request });
@@ -714,8 +725,28 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         { returnToken: supervisor.workers[record.workerId].stopToken } : {}) };
     try {
       await atomicJson(`${root}/worker-${record.workerId}.json`, record);
-      const sendJoin = () => sendAction(root, { type: 'worker-start', workerId: record.workerId,
-        ...record.start }, 'supervisor');
+      const sendJoin = async () => {
+        const { workerId } = record;
+        const start = record.start;
+        let reply, failure;
+        try { reply = await sendAction(root, { type: 'worker-start', workerId, ...start }, 'supervisor'); }
+        catch (error) { failure = error; }
+        if (!reply?.accepted && !reply?.replacementRequired) {
+          // A reply can be lost after the supervisor committed the join. Read
+          // the exact receipt instead of resending or inventing a new hold.
+          const saved = await readSupervisor(root).catch(() => undefined);
+          const binding = saved?.workers[workerId];
+          if (saved?.ownerToken === start.ownerToken && binding?.lastStartNonce === start.nonce &&
+              binding.sessionId === record.sessionId && binding.sessionFile === record.sessionFile &&
+              binding.paneId === record.paneId) {
+            return { accepted: true, workerId, nonce: start.nonce, ownerToken: start.ownerToken,
+              globalPaused: saved.paused, routePaused: saved.routes[binding.route]?.paused,
+              workerPaused: binding.paused };
+          }
+        }
+        if (failure) throw failure;
+        return reply;
+      };
       const guard = promptsFor(ctx);
       const version = stopVersion;
       const pinned = currentSession(ctx);
@@ -1024,7 +1055,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         });
         if (!eligible()) throw new Error('Retained assignment interrupted before adoption');
         commitReady(join(root, `ready-${record.workerId}.json`), record);
-        pi.appendEntry('pi-continuation-worker', { workerId: record.workerId, sessionId: session.id, paneId });
+        pi.appendEntry('pi-continuation-worker', { workerId: record.workerId,
+          sessionId: session.id, paneId, stateRoot: root });
         const previousReceiver = closeReceiver;
         closeReceiver = receiver;
         worker = record;
