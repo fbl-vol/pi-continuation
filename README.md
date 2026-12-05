@@ -141,6 +141,10 @@ For advanced explicit delegation outside `/start-implementation`, with an alread
    (`writer` or `read-only`). It creates a new unfocused Herdr pane, starts normal
    Pi, verifies native identity, enrolls with that exact supervisor, and only then
    sends the task. No worker enrollment command or per-worker confirmation.
+   If the task requests a model, pass `model` as its Pi model ID or `provider/modelId`.
+   If omitted, Pi uses its normal startup selection. An unavailable or ambiguous
+   model is reported before creating a pane; the new session must confirm the
+   selected model before receiving work. No extra confirmation or fallback model.
 3. New workers inherit the same scoped delegation authority. Read-only children
    cannot create writers. A writer may delegate read-only work, not a second writer
    against the same checkout. The planning parent must stop editing before handing

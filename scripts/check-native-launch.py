@@ -43,7 +43,14 @@ class Model(BaseHTTPRequestHandler):
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
-        if self.server.enrollment_reply in ('restart-unenrolled', 'restart-committed') and last['role'] == 'user' and 'Start fixture delegation now.' in last_json:
+        if self.server.delegate_model and last['role'] == 'user' and 'Start a fixture reader on ' in last_json:
+            requested = 'fixture/missing' if 'fixture/missing' in last_json else 'fixture/reader'
+            tool = ('continuation_spawn', dict(key='model-reader', task=REVIEW_TASK, role='read-only', model=requested))
+        elif self.server.delegate_model and last.get('tool_call_id') == 'fixture-continuation_spawn':
+            answer = 'Fixture requester observed the delegation result.'
+        elif self.server.delegate_model and REVIEW_TASK in last_json and last['role'] == 'user':
+            answer = f"Fixture reader ran on {request['model']}."
+        elif self.server.enrollment_reply in ('restart-unenrolled', 'restart-committed') and last['role'] == 'user' and 'Start fixture delegation now.' in last_json:
             tool = ('continuation_spawn', dict(key='restart-writer', task=WRITER_TASK, role='writer'))
         elif self.server.file_prerequisite and attention:
             text = last['content']
@@ -356,11 +363,14 @@ Socket.prototype.write = function (chunk, ...args) {
         });''')
     (profile/'settings.json').write_text(json.dumps(dict(packages=[str(package)], defaultProvider='fixture',
                                                        defaultModel='fixture', defaultThinkingLevel='off')))
+    default_model = {'id': 'fixture', 'name': 'Fixture', 'reasoning': False, 'input': ['text'],
+                     'contextWindow': 8192, 'maxTokens': 1024, 'cost': dict(input=0, output=0, cacheRead=0, cacheWrite=0)}
+    fixture_models = [default_model]
+    if model.delegate_model:
+        fixture_models.append(dict(default_model, id='reader', name='Fixture Reader'))
     (profile/'models.json').write_text(json.dumps({'providers': {'fixture': {
         'baseUrl': f'http://127.0.0.1:{model.server_port}/v1', 'api': 'openai-completions',
-        'apiKey': 'fixture-not-secret', 'models': [{'id': 'fixture', 'name': 'Fixture',
-            'reasoning': False, 'input': ['text'], 'contextWindow': 8192, 'maxTokens': 1024,
-            'cost': dict(input=0, output=0, cacheRead=0, cacheWrite=0)}]}}}))
+        'apiKey': 'fixture-not-secret', 'models': fixture_models}}}))
     bash = shutil.which('bash')
     if not bash:
         raise RuntimeError('Native check requires Bash on PATH')
@@ -619,6 +629,26 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 grant = json.loads(path.read_text())
                 assert grant['role'] == role and grant['scope'] == scope and not grant['revoked']
                 until('planner settled', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                if model.delegate_model:
+                    model.allow_response.set()
+                    if not baseline:
+                        cli('agent', 'prompt', planner, 'Start a fixture reader on fixture/missing under supervision.')
+                        until('unavailable model reported', lambda: 'Fixture requester observed the delegation result.' in visible(planner))
+                        assert 'Model fixture/missing is not available in Pi. No worker started.' in ' '.join(visible(planner).split())
+                        assert not list(state_dir.glob('spawn-*.json'))
+                        assert not json.loads(state_path.read_text())['workers']
+                    cli('agent', 'prompt', planner, 'Start a fixture reader on fixture/reader under supervision.')
+                    attempt_path = until('reader attempt', lambda: next(state_dir.glob('spawn-????????-????-????-????-????????????.json'), None))
+                    reader = until('reader dispatched', lambda: value if (value := json.loads(attempt_path.read_text()))['status'] == 'dispatched' else None, 40)
+                    panes.append(reader['paneId'])
+                    expected = 'fixture' if baseline else 'reader'
+                    journal = Path(reader['child']['sessionFile'])
+                    until('reader used the expected API model', lambda: f'Fixture reader ran on {expected}.' in journal.read_text())
+                    assert reader.get('model') == (None if baseline else 'fixture/reader')
+                    assert json.loads(state_path.read_text())['workers'][reader['workerId']]['sessionFile'] == str(journal)
+                    assert json.loads((state_dir/f"spawn-receipt-{reader['id']}.json").read_text())['status'] == 'sent'
+                    print(f"Native delegated model: requested reader, observed {expected}; one enrolled delegate and sent receipt.", flush=True)
+                    return
                 if recovering:
                     model.allow_response.set()
                     cli('agent', 'prompt', planner, 'Start fixture delegation now.')
@@ -1549,6 +1579,7 @@ if __name__ == '__main__':
     parser.add_argument('--delivery-preferences', action='store_true', help='inspect native delivery menu and cancel')
     parser.add_argument('--enrollment-reply', choices=['lost', 'unstarted', 'restart', 'restart-unenrolled', 'restart-committed'], help='inject a delegated writer enrollment fault')
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
+    parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
     parser.add_argument('--command-picker', action='store_true', help='inspect the ordinary Pi slash autocomplete')
@@ -1599,6 +1630,7 @@ if __name__ == '__main__':
             args.owner_decision = True
         model.file_prerequisite = args.file_prerequisite
         model.file_retry_sent = False
+        model.delegate_model = args.delegate_model
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
         model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()
@@ -1609,7 +1641,7 @@ if __name__ == '__main__':
                 args.worktree_choice, args.paused_supervisor, args.no_supervisor, args.restart_supervisor,
                 args.delivery_preferences, args.reviewer_recovery, args.owner_decision, args.owner_decision_negative,
                 args.owner_chat or args.busy_writer_decision, args.planner_queue, args.parallel_assignment, args.retained_rollover,
-                args.automatic_rollover, args.pi_version, args.manual_delegation, args.manual_coordinator,
+                args.automatic_rollover, args.pi_version, args.manual_delegation or args.delegate_model, args.manual_coordinator,
                 args.pinned_checkpoint, args.command_picker, args.read_only_menu, args.busy_writer_decision)
         finally:
             model.shutdown()

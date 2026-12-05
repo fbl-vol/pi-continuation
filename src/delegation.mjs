@@ -1881,7 +1881,7 @@ async function dispatchSpawn(root, spawn, save, checkLocal, send, signal) {
   const reconcileReceipt = !!spawn.replacementWaitId;
   const result = reconcileReceipt ? await delivery.catch(() => undefined) : await delivery;
   if (!reconcileReceipt && (!result.accepted || result.id !== spawn.id))
-    refuse('Assignment acceptance rejected or uncertain');
+    refuse(result.message ?? 'Assignment acceptance rejected or uncertain');
   // Only a matching native run, not the void sendUserMessage, proves dispatch.
   const path = join(root, `spawn-receipt-${spawn.id}.json`);
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -1977,7 +1977,8 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
   };
   await check(true);
   const proof = await send(root, { type: 'held-enrollment-status', id }, id);
-  if (!proof.accepted || proof.id !== id) refuse('Original delegate cannot confirm uninterrupted enrollment');
+  if (!proof.accepted || proof.id !== id)
+    refuse(proof.message ?? 'Original delegate cannot confirm uninterrupted enrollment');
   // One recovery controller. This claim never permits replay after dispatch
   // intent, even if the restarted requester disappears again.
   const receiptPath = join(root, `spawn-receipt-${id}.json`);
@@ -2018,7 +2019,19 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
   return true;
 }
 
-export async function spawnDelegated({ root, socketPath, paneId, ctx, reference, task, role, key,
+const modelRef = model => model && `${model.provider}/${model.id}`;
+
+async function selectDelegateModel(ctx, requested) {
+  const models = await ctx.modelRegistry.getAvailable();
+  const exact = models.find(model => modelRef(model) === requested);
+  if (exact) return modelRef(exact);
+  const matches = models.filter(model => model.id === requested);
+  if (matches.length === 1) return modelRef(matches[0]);
+  if (matches.length) refuse(`Model ${requested} is offered by multiple providers: ${matches.map(modelRef).join(', ')}. No worker started.`);
+  refuse(`Model ${requested} is not available in Pi. No worker started.`);
+}
+
+export async function spawnDelegated({ root, socketPath, paneId, ctx, reference, task, role, key, model,
   signal, replacementId, ownerLaunch = false, retryAbandonAssignment, commandEvidence, allowed = () => true,
   selectApproval = (title, choices) => ctx.ui.select(title, choices),
   transport = request, readSnapshot = snapshot, send = sendAction }) {
@@ -2085,6 +2098,9 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
       }
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
+  const requestedModel = model ?? retry?.model;
+  const selectedModel = requestedModel === undefined ? undefined : await selectDelegateModel(ctx, requestedModel);
+  if (selectedModel) checkLocal();
   // Claims survive all uncertain effects. Only this exact durable preflight
   // refusal can reuse them, never an attempted pane split or another key.
   if (!retry) {
@@ -2102,6 +2118,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   const spawn = retry ?? { id, grantId: authority.grant.id, authority: reference, ownerToken: authority.ownerToken,
     parent, role, key, task, status: 'prepared', at: new Date().toISOString(),
     ...(recipient ? { recipient, parentWorkerId: parentWorker.workerId } : {}) };
+  if (selectedModel) spawn.model = selectedModel;
   if (!retry) await claim(spawnPath(root, id), spawn);
   const save = async status => { spawn.status = status; await atomicJson(spawnPath(root, id), spawn); };
   const launchFence = ownerLaunch || role === 'writer' ? ownerLaunchPath(root, authority.grant.checkout) : undefined;
@@ -2285,7 +2302,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     // Herdr names are at most 32 characters; keep the full UUID in base 36.
     const name = `pc-${BigInt(`0x${id.replaceAll('-', '')}`).toString(36)}`;
     const started = await transport(socketPath, 'agent.start', { name, kind: 'pi',
-      pane_id: spawn.paneId, args: [], timeout_ms: 30000 }, { timeoutMs: 35000 });
+      pane_id: spawn.paneId, args: selectedModel ? ['--model', selectedModel] : [], timeout_ms: 30000 }, { timeoutMs: 35000 });
     if (started.type !== 'agent_started') refuse('New Pi start was not acknowledged');
     let agent = started.agent;
     const deadline = performance.now() + 30000;
@@ -2297,7 +2314,8 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
         refuse('New Pi startup identity changed');
       if (isSettled(agent) && agent.interactive_ready === true) break;
       if (agent.agent_status === 'blocked' || agent.launch_pending !== true)
-        refuse('New Pi did not become interactive');
+        refuse(selectedModel ? `New Pi did not become interactive with requested model ${selectedModel}` :
+          'New Pi did not become interactive');
       if (performance.now() >= deadline) refuse('New Pi readiness timed out');
       await check();
       const status = await transport(socketPath, 'agent.get', { target: spawn.paneId });
@@ -2307,8 +2325,9 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     }
     await check();
     const hello = await send(root, { type: 'hello', id }, id);
+    if (!hello.accepted || hello.id !== id)
+      refuse(hello.message ?? 'Ordinary continuation extension did not bind in the new Pi session');
     spawn.child = nativeBinding(agent, hello.session ?? {}, authority.grant.cwd);
-    if (!hello.accepted || hello.id !== id) refuse('Ordinary continuation extension did not bind in the new Pi session');
     const { fresh } = await check();
     if (!sameOccupant(fresh.agents.find(a => a.pane_id === spawn.paneId), spawn.child)) refuse('New worker identity changed');
     await save('enrolling');
@@ -2329,7 +2348,7 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     }
     if (!binding || (joined?.accepted && (joined.id !== id || joined.workerId !== binding.workerId))) {
       if (joined) delete spawn.heldBeforeDispatch;
-      refuse('New worker enrollment rejected or uncertain');
+      refuse(joined?.message ?? 'New worker enrollment rejected or uncertain');
     }
     delete spawn.heldBeforeDispatch;
     spawn.workerId = binding.workerId;
@@ -3074,7 +3093,8 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     description: 'Create one new Herdr Pi worker, verify its saved-session identity, enroll with the intended running supervisor BEFORE sending its assignment. Requires a human scope grant via /continuation or inherited delegated grant. Stable key identifies one assignment; rejected/uncertain attempts are held, never blindly retry or change the key. Does not create supervisors or activate paused scopes.',
     promptGuidelines: [delegationInstructions, 'Use continuation_spawn only for explicitly authorized delegation, never brainstorming. Keep the same key for an assignment; inspect held attempts instead of retrying.'],
     parameters: Type.Object({ key: Type.String({ minLength: 1, maxLength: 120 }),
-      task: Type.String({ minLength: 1, maxLength: 16000 }), role: Type.Union([Type.Literal('writer'), Type.Literal('read-only')]) }),
+      task: Type.String({ minLength: 1, maxLength: 16000 }), role: Type.Union([Type.Literal('writer'), Type.Literal('read-only')]),
+      model: Type.Optional(Type.String({ minLength: 1, description: 'Requested Pi model: exact provider/modelId or a unique exact modelId. Omit for normal Pi startup selection. When the user requests a model, pass its Pi ID rather than relying on the default or substituting another model.' })) }),
     execute: async (_call, args, signal, _update, ctx) => {
       if (ctx.mode !== 'tui' || !socketPath || !paneId) refuse('Herdr Pi TUI required');
       const version = generation;
@@ -3227,6 +3247,9 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
           refuse('Delegated startup interrupted; inspect instead of enrolling or delivering a task');
         if (ticket.paneId !== paneId || ticket.terminalId !== spawn.terminalId ||
             (ticket.child && !sameSession(currentSession(ctx), ticket.child))) refuse('Delegated child identity changed');
+        const activeModel = modelRef(ctx.model);
+        if (ticket.model && activeModel !== ticket.model)
+          return { accepted: false, message: `Requested model ${ticket.model} did not start (active model: ${activeModel ?? 'none'}). No task sent.` };
         if (action.type === 'held-enrollment-status' && ticket.status === 'held' && ticket.heldBeforeDispatch && ctx.isIdle())
           return { accepted: true, id: delegationId };
         if (action.type === 'hello' && ticket.status === 'starting')

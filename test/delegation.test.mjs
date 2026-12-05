@@ -131,7 +131,7 @@ async function fixture(t, options = {}) {
       assert.match(params.name, /^[a-z][a-z0-9_-]{0,31}$/);
       child.name = params.name;
       assert.equal(children.filter(c => c.name === child.name).length, 1);
-      assert.deepEqual(params.args, []); // ordinary startup; no SDK/extension-order launcher
+      assert.deepEqual(params.args, options.startArgs ?? []); // ordinary startup; no SDK/extension-order launcher
       const native = f.native(params.pane_id, { delegationId: child.env.PI_CONTINUATION_SPAWN,
         allowTask: true, suppressRun: options.suppressRun,
         onTask: task => {
@@ -147,6 +147,7 @@ async function fixture(t, options = {}) {
         } });
       child.native = native;
       child.native.ctx.cwd = child.cwd;
+      if (options.childModel) child.native.ctx.model = options.childModel;
       child.agent = { ...child.pane, name: params.name, agent: 'pi', cwd: child.cwd, agent_status: 'idle',
         interactive_ready: true, completion_seq: 1, state_change_seq: 1,
         agent_session: { source: 'herdr:pi', agent: 'pi', kind: 'path', value: native.file } };
@@ -225,6 +226,45 @@ test('P1/P2/P7 unsupervised planner creates only a new identity, enrolls before 
   await assert.rejects(f.worker.spawn({ ...task, key: 'renamed' }), /EEXIST/);
   await assert.rejects(f.worker.spawn({ ...task, key: 'changed-role', role: 'read-only' }), /EEXIST/);
   assert.equal(f.effects.filter(e => e === 'task').length, 2, 'one initial task per new worker');
+});
+
+const fixtureDefaultModel = { provider: 'fixture', id: 'default' };
+const fixtureReaderModel = { provider: 'fixture', id: 'reader' };
+const readerTask = { key: 'reader', task: 'Review the source without changes.', role: 'read-only' };
+
+for (const childModel of [fixtureReaderModel, fixtureDefaultModel]) {
+  const matches = childModel === fixtureReaderModel;
+  test(`P1/P2 delegated model ${matches ? 'dispatches on the requested model' : 'rejects a fallback before enrollment'}`, async t => {
+    const f = await fixture(t, { startArgs: ['--model', 'fixture/reader'], childModel });
+    await authorizeDelegation(f.worker, 'read-only', readerTask.task);
+    f.worker.ctx.model = fixtureDefaultModel;
+    f.worker.ctx.modelRegistry = { getAvailable: async () => [fixtureDefaultModel, fixtureReaderModel] };
+
+    const result = f.worker.spawn({ ...readerTask, model: 'reader' });
+    if (matches) {
+      assert.equal((await result).details.status, 'dispatched');
+      assert.deepEqual(f.effects, ['split', 'start', 'task']);
+      assert.equal((await f.attempt()).model, 'fixture/reader');
+    } else {
+      await assert.rejects(result, /Requested model fixture\/reader did not start \(active model: fixture\/default\)/);
+      assert.deepEqual(f.effects, ['split', 'start']);
+      assert.deepEqual((await f.state()).workers, {});
+    }
+  });
+}
+
+test('P1 unavailable or ambiguous explicit model starts no pane and leaves the same assignment usable', async t => {
+  const f = await fixture(t, { startArgs: ['--model', 'fixture/reader'], childModel: fixtureReaderModel });
+  await authorizeDelegation(f.worker, 'read-only', readerTask.task);
+  f.worker.ctx.modelRegistry = { getAvailable: async () => [fixtureDefaultModel, fixtureReaderModel,
+    { provider: 'other', id: 'reader' }] };
+
+  await assert.rejects(f.worker.spawn({ ...readerTask, model: 'missing' }), /Model missing is not available in Pi/);
+  await assert.rejects(f.worker.spawn({ ...readerTask, model: 'reader' }), /multiple providers: fixture\/reader, other\/reader/);
+  assert.deepEqual(f.effects, []);
+  assert.deepEqual(await f.attempts(), []);
+  const resolved = await f.worker.spawn({ ...readerTask, model: 'fixture/reader' });
+  assert.equal(resolved.details.status, 'dispatched');
 });
 
 test('P1/P7 a foreground shell startup job delays the single start request', {
