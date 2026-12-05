@@ -1766,6 +1766,7 @@ async function replacementWriterAuthority(root, spawn, state, live, phase) {
   const waitId = spawn.replacementWaitId;
   if (!isId(waitId) || !isId(spawn.parentWorkerId) || spawn.role !== 'writer' ||
       !(phase === 'launch' ? ['prepared', 'creating', 'split-requested', 'starting', 'enrolling'] :
+        phase === 'recover-enrollment' ? ['held', 'enrolling'] :
         phase === 'finish' ? ['dispatched'] : ['enrolling', 'dispatching']).includes(spawn.status))
     refuse('Replacement has no exact enrollment or dispatch intent');
   if (spawn.status === 'dispatching' && (!isId(spawn.workerId) ||
@@ -1806,6 +1807,21 @@ export async function finishRetainedWriterReplacement(root, ownerId, id, state, 
   state.ownerWaits[ownerId] = { kind: 'child', children: [spawn.workerId] };
   await commit();
   return spawn.workerId;
+}
+
+async function confirmWriterReplacement(root, ticket, previousWriterId, send = sendAction) {
+  const { parent } = ticket;
+  const result = await send(root, { type: 'finish-writer-replacement', id: ticket.id, ownerId: ticket.parentWorkerId,
+    ownerToken: ticket.ownerToken, paneId: parent.paneId, sessionId: parent.sessionId, sessionFile: parent.sessionFile },
+    'supervisor', { timeoutMs: 15000 }).catch(async error => {
+    const current = await readSupervisor(root);
+    const next = current.ownerWaits[ticket.parentWorkerId];
+    if (current.ownerToken !== ticket.ownerToken || current.retiredWorkers[previousWriterId]?.retiredBy !== ticket.id ||
+        next?.kind !== 'child' || next.children.length !== 1 || current.workers[next.children[0]]?.delegationId !== ticket.id)
+      throw error;
+    return { accepted: true };
+  });
+  if (!result.accepted) refuse(result.message ?? 'Replacement started; its original review wait remains fenced');
 }
 
 async function canArchiveNotice(root, notice, state, readPane, readSnapshot) {
@@ -1877,6 +1893,42 @@ async function dispatchSpawn(root, spawn, save, checkLocal, send, signal) {
   refuse('Assignment run was not observed');
 }
 
+// A retained child can outlive a requester restart. The only pauses this
+// recovery may reconcile are those produced by loss of that exact occupant.
+async function replacementEnrollmentState(root, spawn, state, live) {
+  const owner = state.workers[spawn.parentWorkerId];
+  const child = Object.values(state.workers).find(binding => binding.delegationId === spawn.id);
+  const restore = [];
+  if (owner?.paused && owner.reason === 'Worker identity unavailable') restore.push(owner);
+  if (child?.paused && child.reason === 'Assignment owner unavailable') {
+    const observed = await readObservation(root, child.workerId);
+    if (observed.stop || observed.hold || observed.bootstrapPending || state.inflight[child.workerId])
+      refuse('Replacement child has independent work or a hold');
+    restore.push(child);
+  }
+  const workers = { ...state.workers };
+  for (const binding of restore) workers[binding.workerId] = { ...binding, paused: false };
+  const authority = await replacementWriterAuthority(root, spawn, { ...state, workers }, live, 'recover-enrollment');
+  exactEnrollment(spawn, { state: authority.state, fresh: live });
+  return { authority, restore };
+}
+
+export async function activateReplacementEnrollment(root, spawn, state, live, stillCurrent, commit) {
+  const owner = state.workers[spawn.parentWorkerId];
+  if (!owner || !retainedEnrollmentCandidate(spawn, spawn.id, owner.paneId, {
+    id: owner.sessionId, file: owner.sessionFile }, Infinity) || !spawn.replacementWaitId ||
+    (await readJson(join(root, `spawn-enrollment-recovery-${spawn.id}.json`))).id !== spawn.id ||
+    await optionalRecord(join(root, `spawn-receipt-${spawn.id}.json`))) refuse('Exact replacement recovery is not pre-dispatch');
+  const { restore } = await replacementEnrollmentState(root, spawn, state, live);
+  if (!isDeepStrictEqual(spawn, await readJson(spawnPath(root, spawn.id))) || !stillCurrent())
+    refuse('Replacement recovery changed before activation');
+  for (const binding of restore) {
+    binding.paused = false;
+    delete binding.reason;
+  }
+  if (restore.length) await commit();
+}
+
 function retainedEnrollmentCandidate(spawn, id, paneId, session, retainedBefore) {
   return spawn.id === id && spawn.status === 'held' && spawn.heldBeforeDispatch === true && !spawn.workerId &&
     Date.parse(spawn.at) < retainedBefore && ['writer', 'read-only'].includes(spawn.role) && !!spawn.child &&
@@ -1892,9 +1944,27 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
   const checkLocal = () => {
     if (!eligible() || !sameSession(currentSession(ctx), parent)) refuse('Requesting Pi session changed');
   };
-  const check = async () => {
+  let previousWriterId;
+  let restoreReplacement = false;
+  const check = async (beforeRecoveryClaim = false) => {
     checkLocal();
-    const authority = await delegationAuthority(root, spawn.authority, parent);
+    const ordinary = !spawn.replacementWaitId && await delegationAuthority(root, spawn.authority, parent);
+    const fresh = await readSnapshot(socketPath);
+    requireDelegationParent(fresh, parent, true);
+    let authority = ordinary;
+    if (!ordinary) {
+      const state = await readSupervisor(root);
+      if (!await ownerAlive(root, state.ownerToken) || spawn.heldBeforeDispatch !== true)
+        refuse('Original replacement supervisor or enrollment evidence is unavailable');
+      if (beforeRecoveryClaim) {
+        const candidate = await replacementEnrollmentState(root, spawn, state, fresh);
+        authority = candidate.authority;
+        restoreReplacement = candidate.restore.length > 0;
+      } else {
+        authority = await replacementWriterAuthority(root, spawn, state, fresh, 'recover-enrollment');
+      }
+      previousWriterId = state.ownerWaits[spawn.parentWorkerId].queuedDecision.writerId;
+    }
     if (authority.grant.id !== spawn.grantId || authority.ownerToken !== spawn.ownerToken ||
         (spawn.role === 'writer' && authority.role === 'read-only') || authority.recovery)
       refuse('Original delegation authority changed');
@@ -1902,12 +1972,10 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
       const claim = await readJson(writerClaimPath(root, authority.grant.checkout));
       if (claim.id !== id || claim.grantId !== spawn.grantId) refuse('Original writer claim changed');
     }
-    const fresh = await readSnapshot(socketPath);
-    requireDelegationParent(fresh, parent, true);
     checkLocal();
     return exactEnrollment(spawn, { state: authority.state, fresh });
   };
-  await check();
+  await check(true);
   const proof = await send(root, { type: 'held-enrollment-status', id }, id);
   if (!proof.accepted || proof.id !== id) refuse('Original delegate cannot confirm uninterrupted enrollment');
   // One recovery controller. This claim never permits replay after dispatch
@@ -1916,6 +1984,17 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
   await claim(join(root, `spawn-enrollment-recovery-${id}.json`), { id });
   if (!isDeepStrictEqual(spawn, await readJson(path)) || await optionalRecord(receiptPath))
     refuse('Original enrollment is no longer provably before dispatch');
+  if (restoreReplacement) {
+    checkLocal();
+    const restored = await send(root, { type: 'activate-replacement-enrollment', id,
+      ownerId: spawn.parentWorkerId, ownerToken: spawn.ownerToken,
+      paneId: parent.paneId, sessionId: parent.sessionId, sessionFile: parent.sessionFile },
+    'supervisor', { timeoutMs: 15000 }).catch(async error => {
+      if (await check().then(() => true, () => false)) return { accepted: true };
+      throw error;
+    });
+    if (!restored.accepted) refuse(restored.message ?? 'Original replacement enrollment remains paused');
+  }
   const save = async status => { spawn.status = status; await atomicJson(path, spawn); };
   try {
     let binding = await check();
@@ -1930,12 +2009,13 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
     delete spawn.failure;
     delete spawn.heldBeforeDispatch;
     await dispatchSpawn(root, spawn, save, checkLocal, send);
-    return true;
   } catch (error) {
     spawn.failure = error.message;
     await save('held');
     throw error;
   }
+  if (spawn.replacementWaitId) await confirmWriterReplacement(root, spawn, previousWriterId, send);
+  return true;
 }
 
 export async function spawnDelegated({ root, socketPath, paneId, ctx, reference, task, role, key,
@@ -2747,16 +2827,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     const ticket = await readJson(spawnPath(root, prepared.id));
     await spawnDelegated({ root, socketPath, paneId, ctx, reference: ref, task: ticket.task, role: 'writer',
       key: ticket.key, replacementId: ticket.id, allowed: eligible });
-    const result = await sendAction(root, { ...request, type: 'finish-writer-replacement', id: ticket.id },
-      'supervisor', { timeoutMs: 15000 }).catch(async error => {
-      const current = await readSupervisor(root);
-      const old = current.retiredWorkers[wait.queuedDecision.writerId];
-      const next = current.ownerWaits[owner.workerId];
-      if (current.ownerToken !== state.ownerToken || old?.retiredBy !== ticket.id || next?.kind !== 'child' ||
-          next.children.length !== 1 || current.workers[next.children[0]]?.delegationId !== ticket.id) throw error;
-      return { accepted: true };
-    });
-    if (!result.accepted) refuse(result.message ?? 'Replacement started; its original review wait remains fenced');
+    await confirmWriterReplacement(root, ticket, wait.queuedDecision.writerId);
     ctx.ui.notify('Original assignment resumed in a replacement writer with the saved review selection.', 'info');
     return true;
   }
@@ -3093,7 +3164,9 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
               await delay(150);
             }
             if (await recoverHeldEnrollment({ root, socketPath, paneId, ctx, id, eligible, retainedBefore }))
-              ctx.ui.notify('Original delegate enrolled; its assignment started in the same pane.', 'info');
+              ctx.ui.notify(attempt.replacementWaitId ?
+                'Original assignment resumed in a replacement writer with the saved review selection.' :
+                'Original delegate enrolled; its assignment started in the same pane.', 'info');
           } catch (error) {
             if (error.code !== 'EEXIST') ctx.ui.notify(`Original delegate remains held: ${error.message}`, 'warning');
           }

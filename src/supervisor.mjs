@@ -12,7 +12,7 @@ import { sendAction, ownerAlive, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
   ownerRolloverBlocker, selectedReviewFinding, validReviewFindings, validTaskQuestion, matchesTaskQuestion } from './contracts.mjs';
 import { diagnostics, observationOperations, workerStartRefusal } from './diagnostics.mjs';
-import { abandonLaunchApproval, abandonLaunchAssignment, activateRetainedOwnerResume, archiveLaunchNotices,
+import { abandonLaunchApproval, abandonLaunchAssignment, activateReplacementEnrollment, activateRetainedOwnerResume, archiveLaunchNotices,
   bindRetainedOwnerResume, closeLaunchAssignment,
   endedSupervisorPath, enqueueAssignment, finishRetainedAssignment, finishRetainedWriterReplacement, prepareRetainedOwnerResume,
   prepareRetainedWriterTicket, recordAssignmentOutcome, retainedAbsentOwnerCandidate, retainedWriterCandidate, spawnPath, startRetainedAssignment, supervisorPendingPath,
@@ -1108,6 +1108,13 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       return { accepted: false, message: 'Original owner or supervisor is not available for replacement' };
     const readLive = () => snapshot(socketPath);
     try {
+      if (request.type === 'activate-replacement-enrollment') {
+        if (!uuid(request.id)) return { accepted: false };
+        const ticket = await readJson(spawnPath(root, request.id));
+        if (ticket.id !== request.id || ticket.parentWorkerId !== owner.workerId) return { accepted: false };
+        await activateReplacementEnrollment(root, ticket, state, await readLive(), stillCurrent, commit);
+        return { accepted: true };
+      }
       if (request.type === 'finish-writer-replacement') {
         if (!uuid(request.id)) return { accepted: false };
         return { accepted: true, workerId: await finishRetainedWriterReplacement(root, owner.workerId,
@@ -1248,7 +1255,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
               request?.type === 'launch-abandon-assignment' ? acceptLaunchAbandonAssignment(request) :
               request?.type === 'launch-abandon' ? acceptLaunchAbandon(request) :
               ['prepare-owner-resume', 'bind-owner-resume', 'activate-owner-resume'].includes(request?.type) ? acceptOwnerResume(request) :
-              ['prepare-writer-replacement', 'finish-writer-replacement'].includes(request?.type) ? acceptWriterReplacement(request) :
+              ['prepare-writer-replacement', 'activate-replacement-enrollment', 'finish-writer-replacement'].includes(request?.type) ? acceptWriterReplacement(request) :
               request?.type === 'launch-close' ? acceptLaunchClose(request) :
               request?.type === 'reviewer-recovery-health' ? { healthy: active() && subscriptionLive &&
                 !promptActive && !persistenceFailed && state.acceptStarts && !state.paused &&
