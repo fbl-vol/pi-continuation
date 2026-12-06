@@ -338,7 +338,13 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           (owner && ['user', 'released'].includes(state.ownerWaits[owner[0]]?.kind)))) continue;
       const agent = lastSnapshot.agents.find(a => a.pane_id === recipient.paneId);
       if (!sameOccupant(agent, recipient)) {
-        if (notice.recipient) { pauseWorker(state, notice.workerId); await commit(); }
+        // Missing recipients leave notices pending. Persist the pause or a
+        // delivery-pause fence change, not the same state on every wake.
+        if (notice.recipient &&
+            (!state.workers[notice.workerId].paused || state.inflight[notice.workerId]?.deliveryPause !== undefined)) {
+          pauseWorker(state, notice.workerId);
+          await commit();
+        }
         continue;
       }
       if (!reportMail && !isSettled(agent)) continue;

@@ -15,6 +15,7 @@ import tempfile
 import termios
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = Path(__file__).resolve().parents[1]
@@ -258,7 +259,7 @@ class Model(BaseHTTPRequestHandler):
             gate = self.server.release_reader[reader]
         if self.server.reader_multi and answer == 'Fixture extra slot completed.':
             gate = self.server.release_reader[0]
-        if self.server.slow_reader_enrollment and request['model'] == 'reader':
+        if (self.server.slow_reader_enrollment or self.server.reader_join_backlog) and request['model'] == 'reader':
             gate = self.server.release_reader[0]
         if not gate.wait(55):
             self.send_error(504)
@@ -360,6 +361,44 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
+    if model.reader_join_backlog:
+        hook = root/'reader-join-backlog.cjs'
+        hook.write_text(r'''const { Socket } = require('node:net');
+const { readFileSync, renameSync, writeFileSync } = require('node:fs');
+const { rename } = require('node:fs/promises');
+const fs = require('node:fs/promises');
+const { join } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const state = join(process.env.HOME, '.pi-continuation');
+let bursting = false;
+fs.rename = async function (src, dst) {
+  // Reproduce the observed cost of repeated supervisor state replacements.
+  if (bursting && dst === join(state, 'supervisor.json')) await delay(65);
+  return rename(src, dst);
+};
+require('node:module').syncBuiltinESMExports();
+const emit = Socket.prototype.emit;
+Socket.prototype.emit = function (event, data, ...args) {
+  if (!bursting && event === 'data' && typeof data === 'string' && data.startsWith('{"type":"worker-start",')) {
+    const { workerId, nonce } = JSON.parse(data);
+    const worker = JSON.parse(readFileSync(join(state, `worker-${workerId}.json`)));
+    if (worker.delegationId === nonce) {
+      bursting = true;
+      const target = join(state, `observation-${process.env.FIXTURE_ORPHAN}.json`);
+      const observed = readFileSync(target);
+      for (let i = 0; i < 50; i++) {
+        writeFileSync(target + '.tmp', observed);
+        renameSync(target + '.tmp', target);
+      }
+      // Allow the already-arrived filesystem events to be handled before Join.
+      setTimeout(() => emit.call(this, event, data, ...args), 250);
+      return true;
+    }
+  }
+  return emit.call(this, event, data, ...args);
+};
+''')
+        env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_ORPHAN=model.orphan_worker_id)
     if model.late_worker_join or model.slow_reader_enrollment:
         hook = root/'late-worker-join.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
@@ -616,6 +655,27 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 return
             state_dir = home/'.pi-continuation'
             state_path = state_dir/'supervisor.json'
+            if model.reader_join_backlog:
+                state_dir.mkdir(mode=0o700, exist_ok=True)
+                orphan = model.orphan_worker_id
+                checkpoint = work/'old-reader-checkpoint.md'
+                checkpoint.write_text('Retained paused reader. Its old recipient has left.\n')
+                recipient = dict(id=str(uuid.uuid4()), role='owner', sessionId=str(uuid.uuid4()),
+                                 sessionFile=str(work/'old-recipient.jsonl'), paneId='old:p2')
+                old = dict(workerId=orphan, route='old', paused=True, sessionId=str(uuid.uuid4()),
+                           sessionFile=str(work/'old-reader.jsonl'), paneId='old:p1', checkpoint=str(checkpoint),
+                           recipient=recipient)
+                (state_dir/f'worker-{orphan}.json').write_text(json.dumps(old))
+                (state_dir/f'observation-{orphan}.json').write_text(json.dumps(dict(schemaVersion=1, version=1,
+                    session=dict(id=old['sessionId'], file=old['sessionFile']), outcome='unknown', stop=None, hold=True)))
+                pending_notices = {}
+                for _ in range(10):
+                    notice = str(uuid.uuid4())
+                    pending_notices[notice] = dict(id=notice, workerId=orphan, route='old', kind='blocker',
+                                                   status='pending', text='Retained notice.', recipient=recipient)
+                state_path.write_text(json.dumps(dict(paused=True, acceptStarts=False,
+                                                      routes={'old': {'paused': False}}, workers={orphan: old},
+                                                      notices=pending_notices)))
             if no_supervisor:
                 assert not state_path.exists()
             else:
@@ -1032,13 +1092,13 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
                 cli('agent', 'send-keys', planner, 'enter')
                 until('worker joined', lambda: 'Worker supervision started;' in visible(planner))
-                parent = next(iter(json.loads(state_path.read_text())['workers'].values()))
+                parent = next(w for w in json.loads(state_path.read_text())['workers'].values() if w['paneId'] == planner)
                 model.requester_worker_id = parent['workerId']
                 session = cli('agent', 'get', planner)['agent']['agent_session']['value']
                 assert parent['paneId'] == planner and parent['sessionFile'] == session and not parent['paused']
                 original_panes = {item['pane_id'] for item in cli('pane', 'list')['panes']}
                 cli('agent', 'prompt', planner, 'Read three synthetic records in parallel. Use the fixture reader model and give the next record to whoever finishes first.')
-                if baseline and not model.slow_reader_enrollment:
+                if baseline and not (model.slow_reader_enrollment or model.reader_join_backlog):
                     until('supervised requester refused before confirmation', lambda: 'No scoped delegation grant' in visible(planner))
                     assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
                     assert {item['pane_id'] for item in cli('pane', 'list')['panes']} == original_panes
@@ -1049,6 +1109,17 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 cli('agent', 'send-keys', planner, 'enter')
                 def launch_tickets():
                     return [json.loads(path.read_text()) for path in state_dir.glob('spawn-????????-*.json')]
+                if baseline and model.reader_join_backlog:
+                    first = until('the first reader held after queue starvation', lambda: next((t for t in launch_tickets()
+                                  if t['key'] == 'supervised-queue/1' and t['status'] == 'held'), None), 55)
+                    screen = subprocess.check_output([herdr, 'pane', 'read', first['paneId'],
+                                                      '--source', 'recent-unwrapped', '--lines', '45'],
+                                                     cwd=work, env=env, text=True, timeout=8)
+                    assert 'IPC_TIMEOUT' in ''.join(screen.split()), screen
+                    assert not (state_dir/f"spawn-receipt-{first['id']}.json").exists()
+                    assert json.loads(state_path.read_text())['notices'] == pending_notices
+                    print('Native backlog baseline: first delegated Join timed out with old notices unchanged.', flush=True)
+                    return
                 if baseline and model.slow_reader_enrollment:
                     def held_children():
                         tickets = launch_tickets()
@@ -1063,14 +1134,19 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     assert set(json.loads(state_path.read_text())['workers']) == {parent['workerId']}
                     print('Native v0.7.25 baseline: three delegated IPC timeouts, three held panes, no result or dispatch.', flush=True)
                     return
-                if model.slow_reader_enrollment:
+                if model.slow_reader_enrollment or model.reader_join_backlog:
                     def dispatched_children():
                         tickets = launch_tickets()
                         assert not any(t['status'] == 'held' for t in tickets), [(t['key'], t.get('failure')) for t in tickets]
                         return tickets if len(tickets) == 3 and all(t['status'] == 'dispatched' for t in tickets) else None
                     tickets = until('the three delayed joins dispatched without replay', dispatched_children, 65)
-                    frames = [json.loads(line) for line in (root/'worker-join-frames').read_text().splitlines()]
-                    assert len(frames) == 3 and {frame['nonce'] for frame in frames} == {t['id'] for t in tickets}
+                    if model.slow_reader_enrollment:
+                        frames = [json.loads(line) for line in (root/'worker-join-frames').read_text().splitlines()]
+                        assert len(frames) == 3 and {frame['nonce'] for frame in frames} == {t['id'] for t in tickets}
+                    else:
+                        after = json.loads(state_path.read_text())
+                        assert after['workers'][model.orphan_worker_id] == old
+                        assert all(after['notices'][i] == value for i, value in pending_notices.items())
                     print('Native delayed delegated enrollment: all three original children joined once and dispatched.', flush=True)
                     # Observe enrollment independently of other children finishing
                     # while the original requester is still launching the queue.
@@ -2196,6 +2272,7 @@ if __name__ == '__main__':
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
     parser.add_argument('--supervised-reader-queue', action='store_true', help='confirm and run an ordinary reader queue from an exactly supervised worker')
     parser.add_argument('--slow-reader-enrollment', action='store_true', help='run that queue with delegated Join frames delayed beyond 2.5 seconds')
+    parser.add_argument('--reader-join-backlog', action='store_true', help='test delegated Join during a burst of wakes with retained unreachable notices')
     parser.add_argument('--ordinary-delegate', action='store_true', help='exercise read-only delegation from chat without setup')
     parser.add_argument('--reader-refill', action='store_true', help='send two tasks to one reader in the same confirmed queue')
     parser.add_argument('--reader-multi', action='store_true', help='reuse one reader, add one slot, and refill whichever finishes first')
@@ -2270,7 +2347,9 @@ if __name__ == '__main__':
         model.reader_fresh_held = args.reader_fresh_held or model.reader_handoff
         model.reader_refill = args.reader_refill or args.reader_multi
         model.slow_reader_enrollment = args.slow_reader_enrollment
-        model.supervised_reader_queue = args.supervised_reader_queue or model.slow_reader_enrollment
+        model.reader_join_backlog = args.reader_join_backlog
+        model.orphan_worker_id = str(uuid.uuid4())
+        model.supervised_reader_queue = args.supervised_reader_queue or model.slow_reader_enrollment or model.reader_join_backlog
         model.requester_worker_id = None
         model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held or model.supervised_reader_queue
         model.delegate_model = args.delegate_model or model.ordinary_delegate

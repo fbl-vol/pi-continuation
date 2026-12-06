@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.27] - 2026-12-06
+
+- Stop rewriting supervisor state on every wake for pending notices whose recipient is unavailable and whose worker is already paused. The redundant writes could delay new worker joins. Notices stay pending, existing holds are preserved, and the Join deadline is unchanged.
+
 ## [0.7.26] - 2026-12-06
 
 - Delegated workers, including queued readers, now get 15 seconds to join the supervisor instead of 2.5. The enclosing enrollment call waits up to 30 seconds to leave time for registration and checks. This does not retry or clear previously held attempts.
