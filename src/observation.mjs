@@ -800,7 +800,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         let reply, failure;
         try {
           reply = await sendAction(root, { type: 'worker-start', workerId, ...start }, 'supervisor',
-            delegated ? undefined : { timeoutMs: WORKER_JOIN_TIMEOUT_MS });
+            { timeoutMs: WORKER_JOIN_TIMEOUT_MS });
         }
         catch (error) { failure = error; }
         if (!reply?.accepted && !reply?.replacementRequired) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.26] - 2026-12-06
+
+- Delegated workers, including queued readers, now get 15 seconds to join the supervisor instead of 2.5. The enclosing enrollment call waits up to 30 seconds to leave time for registration and checks. This does not retry or clear previously held attempts.
+
 ## [0.7.25] - 2026-12-06
 
 - Manual Join waits 15 seconds for the supervisor. If the exact join commits later, Pi confirms it automatically without joining again or clearing a separate hold. Older ambiguous holds are unchanged.

@@ -20,6 +20,8 @@ import { listenJson, ownerAlive, sendAction, supportsAssignmentAbandonment } fro
 import { observationOperations } from './diagnostics.mjs';
 
 const exec = promisify(execFile);
+// Allow the child's 15-second supervisor join plus its own registration and checks.
+const ENROLL_TIMEOUT_MS = 30_000;
 export async function checkoutRoot(cwd) {
   const { stdout } = await exec('git', ['-C', cwd, 'rev-parse', '--show-toplevel'],
     { timeout: 2500, maxBuffer: 8192, windowsHide: true });
@@ -2009,7 +2011,7 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
     if (!binding) {
       await save('enrolling');
       checkLocal();
-      await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: 15000 }).catch(() => undefined);
+      await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: ENROLL_TIMEOUT_MS }).catch(() => undefined);
       binding = await check();
     }
     if (!binding) refuse('Original delegate has no confirmed enrollment');
@@ -2349,14 +2351,14 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
     // The enrollment ACK is not the commit boundary.
     const enrollment = async () => exactEnrollment(spawn, await check());
     let joined;
-    try { joined = await send(root, { type: 'enroll', id }, id, { timeoutMs: 15000 }); }
+    try { joined = await send(root, { type: 'enroll', id }, id, { timeoutMs: ENROLL_TIMEOUT_MS }); }
     catch { spawn.heldBeforeDispatch = true; }
     let binding = await enrollment();
     if (!binding && !joined) {
       // This is a conditional operation on the original child, not a second
       // bootstrap. Its serialized receiver refuses if enrollment is in flight
       // or has already created a registration.
-      try { joined = await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: 15000 }); }
+      try { joined = await send(root, { type: 'enroll-if-unstarted', id }, id, { timeoutMs: ENROLL_TIMEOUT_MS }); }
       catch { /* A matching commit may still be visible. */ }
       binding = await enrollment();
     }
