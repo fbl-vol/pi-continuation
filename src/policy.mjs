@@ -55,6 +55,7 @@ export function planDisposition(state, args, checkpoint, materialEvidence = '') 
 export function recordDisposition(state, workerId, stop, action) {
   state.handled[workerId] = stop;
   state.dispositions[workerId] = { stop, action };
+  if (state.repair[workerId]?.stop === stop) delete state.repair[workerId].readers;
   if (['pause', 'blocker', 'decision'].includes(action)) pauseWorker(state, workerId);
   // A later notice must never clear a successful delivery's no-resend guard.
 }
@@ -118,7 +119,9 @@ export function setScopePaused(state, kind, id, paused) {
   if (!paused && kind === 'worker' && target.stopped)
     throw new Error('Stopped worker must return explicitly from its own session');
   if (!paused && target.paused && kind === 'worker') {
-    delete state.repair[id];
+    const repair = state.repair[id];
+    if (repair?.readers) state.repair[id] = { stop: repair.stop, count: 0, readers: repair.readers };
+    else delete state.repair[id];
     if (state.blocked?.[id]) delete state.blocked[id].handled;
     const disposition = state.dispositions[id];
     if (disposition && disposition.stop === state.handled[id] &&

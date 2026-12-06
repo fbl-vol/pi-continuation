@@ -28,6 +28,9 @@ ROLLOVER_PUSH = 'git push fixture HEAD:refs/heads/verified-a'
 MISSING_SCANS = 'Two source scans are missing: marriage.txt and burial.txt. The independent index is still unfinished.'
 SCANS_SUPPLIED = 'Both requested files are supplied. Checking and finishing the two lookups remains approved.'
 FILE_TASK_DONE = 'Finished the synthetic file task.'
+READER_WAITS = ['Both fixture readers are working. Their two handoffs remain outstanding.',
+                'Collected the first fixture handoff. The second fixture reader is still working.']
+READER_WORK_DONE = 'Collected both fixture handoffs; the assigned work is complete.'
 
 
 class Model(BaseHTTPRequestHandler):
@@ -43,7 +46,34 @@ class Model(BaseHTTPRequestHandler):
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
-        if self.server.delegate_model and last['role'] == 'user' and 'Start a fixture reader on ' in last_json:
+        reader = next((i for i in range(2) if last['role'] == 'user' and f'Perform fixture reading {i}.' in last_json), None)
+        if self.server.reader_wait and attention:
+            text = last['content']
+            if isinstance(text, list):
+                text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
+            for report in json.loads(text.rsplit('\n\n', 1)[-1]):
+                result = report.get('finalReply')
+                if result not in [*READER_WAITS, READER_WORK_DONE]:
+                    continue
+                args = dict(workerId=report['id'], stop=report['stop'], evidence=result)
+                if result == READER_WORK_DONE:
+                    args.update(action='acknowledge', reportHash=report['reportHash'])
+                elif report.get('readerUpdates'):
+                    args.update(action='resume')
+                elif self.server.reader_wait_baseline:
+                    answer = 'All readers are working. No continuation sent.'
+                    break
+                else:
+                    args.update(action='wait-for-readers', readers=self.server.reader_panes[READER_WAITS.index(result):])
+                tool = ('continuation_disposition', args)
+                break
+        elif self.server.reader_wait and reader is not None:
+            answer = f'Fixture handoff {reader} is ready.'
+        elif self.server.reader_wait and 'Coordinate both fixture readers.' in last_json and last['role'] == 'user':
+            answer = READER_WAITS[0]
+        elif self.server.reader_wait and 'Continue the already approved assignment' in last_json:
+            answer = READER_WORK_DONE if READER_WAITS[1] in json.dumps(messages) else READER_WAITS[1]
+        elif self.server.delegate_model and last['role'] == 'user' and 'Start a fixture reader on ' in last_json:
             requested = 'fixture/missing' if 'fixture/missing' in last_json else 'fixture/reader'
             tool = ('continuation_spawn', dict(key='model-reader', task=REVIEW_TASK, role='read-only', model=requested))
         elif self.server.delegate_model and last.get('tool_call_id') == 'fixture-continuation_spawn':
@@ -146,6 +176,8 @@ class Model(BaseHTTPRequestHandler):
         gate = (self.server.allow_recovery if ((self.server.owner_decision or self.server.writer_task_question) and attention) or
                 'Recovery fixture task' in json.dumps(last) else
                 self.server.allow_writer if writer else self.server.allow_response)
+        if self.server.reader_wait and reader is not None:
+            gate = self.server.release_reader[reader]
         if not gate.wait(55):
             self.send_error(504)
             return
@@ -468,6 +500,52 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('active supervisor', lambda: state_path.exists() and json.loads(state_path.read_text())['acceptStarts'])
             def join_supervision(pane):
                 management_action(pane, 'Join this session to supervision')
+
+            if model.reader_wait:
+                join_supervision(planner)
+                until('coordinator join confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                worker = until('exact coordinator joined', lambda: next(iter(json.loads(state_path.read_text())['workers'].values()), None))
+                worker_id = worker['workerId']
+                for i in range(2):
+                    pane = cli('pane', 'split', planner, '--direction', 'right', '--cwd', str(work))['pane']['pane_id']
+                    panes.append(pane)
+                    model.reader_panes.append(pane)
+                    until('reader shell ready', lambda: shell_alone(pane))
+                    cli('agent', 'start', f'fixture-reader-{i}', '--kind', 'pi', '--pane', pane)
+                    cli('agent', 'prompt', pane, f'Perform fixture reading {i}.')
+                    until('exact reader working', lambda: (agent := cli('agent', 'get', pane)['agent'])['agent_status'] == 'working' and agent.get('agent_session'))
+                    if evidence:
+                        (evidence/f'reader-{i}.json').write_text(json.dumps(cli('agent', 'get', pane)['agent']))
+                cli('agent', 'prompt', planner, 'Coordinate both fixture readers.')
+                def state():
+                    return json.loads(state_path.read_text())
+                def repair():
+                    return state().get('repair', {}).get(worker_id, {})
+                if baseline:
+                    until('old supervisor pauses after two unresolved wakeups', lambda: repair().get('failure') == 'Unresolved after corrective wake')
+                    assert state()['workers'][worker_id]['paused']
+                    for i, pane in enumerate(model.reader_panes):
+                        model.release_reader[i].set()
+                        until('baseline reader finishes', lambda: f'Fixture handoff {i} is ready.' in ' '.join(visible(pane).split()))
+                    assert state()['workers'][worker_id]['paused'] and not state().get('resumed', {}).get(worker_id)
+                    print('Native baseline: two unresolved assessments paused the coordinator; finished readers did not wake it.', flush=True)
+                    return
+                def observing(readers):
+                    current = repair()
+                    return current if [item['paneId'] for item in current.get('readers', [])] == readers else None
+                for i in range(2):
+                    wait = until(f'reader round {i} durably parked', lambda: observing(model.reader_panes[i:]))
+                    assert not state()['workers'][worker_id]['paused']
+                    assert state().get('resumed', {}).get(worker_id) != wait['stop']
+                    model.release_reader[i].set()
+                    until(f'reader round {i} wakes the coordinator', lambda: state().get('resumed', {}).get(worker_id) == wait['stop'])
+                until('coordinator collected both results', lambda: READER_WORK_DONE in Path(worker['sessionFile']).read_text())
+                assert not state()['workers'][worker_id]['paused']
+                assert list(state()['workers']) == [worker_id], 'existing readers were never enrolled'
+                assert Path(worker['sessionFile']).read_text().count('Continue the already approved assignment') == 2
+                print('Native reader wait: two results woke the exact coordinator once each, without reader registration or a user restart.', flush=True)
+                return
 
             if model.reload_worker_join:
                 join_supervision(planner)
@@ -1619,6 +1697,7 @@ if __name__ == '__main__':
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
     parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
+    parser.add_argument('--reader-wait', action='store_true', help='wake an exact coordinator when its existing unsupervised readers settle')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
     parser.add_argument('--pinned-checkpoint', action='store_true', help='register a paused pinned worker with an initial task')
     parser.add_argument('--command-picker', action='store_true', help='inspect the ordinary Pi slash autocomplete')
@@ -1671,6 +1750,10 @@ if __name__ == '__main__':
         model.file_retry_sent = False
         model.delegate_model = args.delegate_model
         model.reload_worker_join = args.reload_worker_join
+        model.reader_wait = args.reader_wait
+        model.reader_wait_baseline = args.baseline
+        model.reader_panes = []
+        model.release_reader = [threading.Event(), threading.Event()]
         model.writer_task_question = args.writer_task_question or args.writer_task_question_paused
         model.writer_task_question_paused = args.writer_task_question_paused
         model.allow_recovery = threading.Event()
@@ -1684,4 +1767,6 @@ if __name__ == '__main__':
                 args.automatic_rollover, args.pi_version, args.manual_delegation or args.delegate_model, args.manual_coordinator,
                 args.pinned_checkpoint, args.command_picker, args.read_only_menu, args.busy_writer_decision)
         finally:
+            for gate in model.release_reader:
+                gate.set()
             model.shutdown()
