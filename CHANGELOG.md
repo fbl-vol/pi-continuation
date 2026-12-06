@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.24] - 2026-12-06
+
+- Start a bounded read-only reader queue from ordinary chat with one native Pi confirmation and an already-running supervisor. Results go to the exact requesting session. Eligible readers take confirmed follow-up tasks after delivery, without another confirmation or pane split.
+- Reuse previously enrolled readers from verified finished queues, including after requester departure or graceful supervisor replacement. Requests that forbid new panes start none. Held, busy, uncertain, and unregistered panes are not taken over or automatically closed.
+
 ## [0.7.23] - 2026-12-06
 
 - A coordinator can wait for already-working Herdr Pi readers without being paused. When a watched reader settles, becomes blocked, or becomes unavailable, the supervisor reassesses the same stop. This does not enroll or launch readers, change delegation grants, or clear existing pauses.
