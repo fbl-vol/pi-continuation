@@ -180,7 +180,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         try {
           available = await readerAvailableAfterDeparture(root, state, binding, lastSnapshot);
           if (available && binding.readerAvailable?.ownerToken !== state.ownerToken) {
-            available = await rememberReaderQueueCompletion(root, state, binding, lastSnapshot, true);
+            available = await rememberReaderQueueCompletion(root, state, binding, lastSnapshot);
             if (available) {
               binding.readerAvailable = { ownerToken: state.ownerToken };
               changed = true;
@@ -193,7 +193,6 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         if (available) continue;
         reason = 'Assignment owner unavailable';
       } else {
-        if (binding.readerAvailable) { delete binding.readerAvailable; changed = true; }
         try {
           await checkpointPath(id);
           if (binding.delegationId) {
@@ -406,8 +405,15 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     const token = state.ownerToken;
     const allowed = () => active() && subscriptionLive && !promptActive && state.ownerToken === token;
     for (const worker of Object.values(state.workers)) {
-      try { await refillReader(root, state, worker, lastSnapshot, allowed, sendWorkerAction); }
-      catch (error) { report('refill reader', error, diagnosticContext); }
+      if (!allowed() || worker.recipient?.role !== 'reader-inbox') continue;
+      try {
+        if (worker.readerAvailable?.ownerToken !== token &&
+            await rememberReaderQueueCompletion(root, state, worker, lastSnapshot) && allowed()) {
+          worker.readerAvailable = { ownerToken: token };
+          await commit();
+        }
+        await refillReader(root, state, worker, lastSnapshot, allowed, sendWorkerAction);
+      } catch (error) { report('advance reader queue', error, diagnosticContext); }
     }
   };
   const advanceQueuedAssignments = async ctx => {

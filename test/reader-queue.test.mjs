@@ -122,7 +122,7 @@ test('spare capacity needs positive requester departure and finished delivery', 
   assert.equal(await s.available(), false); // Same saved session still exists elsewhere.
   s.live.agents = [reader];
   assert.equal(await s.available(), true);
-  assert.equal(await rememberReaderQueueCompletion(s.root, s.state, s.worker, s.live, true), true);
+  assert.equal(await rememberReaderQueueCompletion(s.root, s.state, s.worker, s.live), true);
   const predecessor = { token: s.state.ownerToken, sessionId: randomUUID() };
   s.worker.readerAvailable = { ownerToken: predecessor.token };
   s.state.predecessorSupervisor = predecessor;

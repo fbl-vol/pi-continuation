@@ -36,12 +36,12 @@ async function carriesAvailability(root, state, worker, grant) {
   return proof?.ownerToken === grant.ownerToken;
 }
 
-async function readyReader(root, state, worker, live, allowDeparted = false) {
+async function readyReader(root, state, worker, live, allowCompleted = false) {
   if (state.paused || worker.paused || worker.stopped || state.routes[worker.route]?.paused ||
       worker.recipient?.role !== 'reader-inbox' || !worker.delegationId || state.inflight[worker.workerId]) return;
   const reader = live.agents.find(agent => agent.pane_id === worker.paneId);
   const requester = live.agents.find(agent => agent.pane_id === worker.recipient.paneId);
-  const departed = allowDeparted && requesterDeparted(live, worker.recipient);
+  const departed = allowCompleted && requesterDeparted(live, worker.recipient);
   if (!sameOccupant(reader, worker) || !isSettled(reader) || !(departed || sameOccupant(requester, worker.recipient))) return;
   const spawn = await readJson(join(root, `spawn-${worker.delegationId}.json`));
   if (spawn.status !== 'dispatched' || spawn.role !== 'read-only' || spawn.workerId !== worker.workerId ||
@@ -51,7 +51,7 @@ async function readyReader(root, state, worker, live, allowDeparted = false) {
   const grant = await readJson(join(root, `delegation-${grantId}.json`));
   if (grant.id !== grantId || (grantId !== spawn.grantId && !grant.readerQueue?.initial?.[worker.workerId]) ||
       (grant.readerQueue && grant.readerQueue.model !== spawn.model) || grant.revoked ||
-      (grant.ownerToken !== state.ownerToken && !(departed && await carriesAvailability(root, state, worker, grant))) ||
+      (grant.ownerToken !== state.ownerToken && !(allowCompleted && await carriesAvailability(root, state, worker, grant))) ||
       grant.readerInboxId !== worker.recipient.id ||
       !(departed ? grant.parent?.paneId === worker.recipient.paneId && grant.parent?.terminalId === worker.recipient.terminalId &&
         grant.parent?.sessionId === worker.recipient.sessionId && grant.parent?.sessionFile === worker.recipient.sessionFile :
@@ -122,8 +122,9 @@ async function completedQueue(root, state, live, ready) {
 
 // Pin all members before changing any one binding, so the first handoff cannot
 // erase the completion evidence needed to reuse the remaining slots.
-export async function rememberReaderQueueCompletion(root, state, worker, live, allowDeparted = !!worker.readerAvailable) {
-  const ready = await readyReader(root, state, worker, live, allowDeparted);
+export async function rememberReaderQueueCompletion(root, state, worker, live) {
+  if (hasPendingNotice(state, worker)) return false;
+  const ready = await readyReader(root, state, worker, live, true);
   const proof = ready && await completedQueue(root, state, live, ready);
   if (!proof) return false;
   try { await claim(completionPath(root, ready.grant.id), proof); }
@@ -147,7 +148,7 @@ export async function findReusableReader(root, state, live, requester, model, ex
     if (!ownsReader && (!allowHandoff || worker.workspaceId !== requester.workspaceId || worker.cwd !== requester.cwd))
       continue;
     if (hasPendingNotice(state, worker)) continue;
-    const ready = await readyReader(root, state, worker, live, !ownsReader && !!worker.readerAvailable);
+    const ready = await readyReader(root, state, worker, live, !!worker.readerAvailable);
     if (!ready || ready.model !== model) continue;
     if (await completedQueue(root, state, live, ready)) return { workerId: worker.workerId, grantId: ready.grant.id, stop: ready.report.stop,
       recipientId: worker.recipient.id };

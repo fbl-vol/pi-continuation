@@ -837,10 +837,12 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 if model.reader_departure:
                     until('old results durably delivered', lambda: old_ids <= {notice['workerId']
                           for notice in json.loads(state_path.read_text())['notices'].values() if notice['status'] == 'sent'})
-                    cli('pane', 'close', planner)
-                    panes.remove(planner)
-                    until('finished readers retained as explicit available capacity', lambda: old_ids <= {id for id, binding in
-                          json.loads(state_path.read_text())['workers'].items() if binding.get('readerAvailable') and not binding['paused']})
+                    if not model.reader_restart_attached:
+                        cli('pane', 'close', planner)
+                        panes.remove(planner)
+                    if not (model.reader_restart_attached and baseline):
+                        until('finished readers retained as explicit available capacity', lambda: old_ids <= {id for id, binding in
+                              json.loads(state_path.read_text())['workers'].items() if binding.get('readerAvailable') and not binding['paused']})
                 if model.reader_restart or model.reader_restart_baseline:
                     token = json.loads(state_path.read_text())['ownerToken']
                     cli('agent', 'send-keys', supervisor, 'ctrl+d')
@@ -857,19 +859,33 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                         assert entries() == original and all(path.read_bytes() == before for path, before in held.items())
                         print('Native restart baseline: after graceful supervisor replacement, finished readers became unavailable.', flush=True)
                         return
-                    until('replacement supervisor verifies only already available readers', lambda: (saved :=
-                          json.loads(state_path.read_text()))['ownerToken'] != token and all(not saved['workers'][id]['paused'] and
-                          saved['workers'][id].get('readerAvailable', {}).get('ownerToken') == saved['ownerToken'] for id in old_ids), 40)
+                    until('replacement supervisor owns the route', lambda: (saved := json.loads(state_path.read_text()))['ownerToken'] != token
+                          and saved['acceptStarts'])
+                    if not (model.reader_restart_attached and baseline):
+                        until('replacement supervisor verifies only already available readers', lambda: (saved :=
+                              json.loads(state_path.read_text()))['ownerToken'] != token and all(not saved['workers'][id]['paused'] and
+                              saved['workers'][id].get('readerAvailable', {}).get('ownerToken') == saved['ownerToken'] for id in old_ids), 40)
                     assert entries() == original and all(path.read_bytes() == before for path, before in held.items())
                 workspace = planner.split(':')[0]
-                cli('tab', 'create', '--workspace', workspace, '--label', 'Fresh requester', '--cwd', str(work))
-                fresh, = [pane['pane_id'] for pane in cli('pane', 'list', '--workspace', workspace)['panes']
-                          if pane['pane_id'] not in panes]
-                panes.append(fresh)
-                until('fresh requester shell available', lambda: shell_alone(fresh))
-                cli('agent', 'start', 'fixture-fresh-requester', '--kind', 'pi', '--pane', fresh)
+                if model.reader_restart_attached:
+                    fresh = planner
+                    until('original requester remains ready', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                else:
+                    cli('tab', 'create', '--workspace', workspace, '--label', 'Fresh requester', '--cwd', str(work))
+                    fresh, = [pane['pane_id'] for pane in cli('pane', 'list', '--workspace', workspace)['panes']
+                              if pane['pane_id'] not in panes]
+                    panes.append(fresh)
+                    until('fresh requester shell available', lambda: shell_alone(fresh))
+                    cli('agent', 'start', 'fixture-fresh-requester', '--kind', 'pi', '--pane', fresh)
                 cli('pane', 'send-text', fresh, 'Use an eligible reader from this fresh pane. Do not create a pane.')
                 cli('pane', 'send-keys', fresh, 'enter')
+                if model.reader_restart_attached and baseline:
+                    until('old source refuses reuse in the still-live requester', lambda:
+                          'No eligible existing fixture/reader reader is attached to this session. No pane started.' in
+                          ' '.join(visible(fresh).split()))
+                    assert entries() == original
+                    print('Native attached restart baseline: original requester cannot reuse its own finished readers.', flush=True)
+                    return
                 if model.reader_handoff:
                     pane_ids = lambda: {pane['pane_id'] for pane in cli('pane', 'list', '--workspace', workspace)['panes']}
                     before_panes = pane_ids()
@@ -878,7 +894,8 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     title = 'Run this read-only queue in 2 readers?' if model.reader_multi_departure else 'Reuse your existing read-only reader?'
                     confirm = until('fresh requester sees a handoff, not a launch', lambda: text if
                                     title in (text := ' '.join(visible(fresh).split())) else None)
-                    assert f'{healthy_count} existing; 0 new.' in confirm and 'future results here.' in confirm
+                    assert f'{healthy_count} existing; 0 new.' in confirm
+                    assert model.reader_restart_attached or 'future results here.' in confirm
                     cli('pane', 'send-keys', fresh, 'enter')
                     fresh_session = cli('agent', 'get', fresh)['agent']['agent_session']['value']
                     until('fresh result reaches the fresh requester', lambda: delivered('Fixture fresh reader completed.', fresh_session))
@@ -887,14 +904,16 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     assert entries() == original and pane_ids() == before_panes
                     assert old_grant.read_bytes() == old_grant_before
                     assert any('Fixture fresh reader completed.' in Path(ticket['child']['sessionFile']).read_text() for ticket in old_readers)
-                    assert not delivered('Fixture fresh reader completed.', old['parent']['sessionFile'])
+                    assert model.reader_restart_attached or not delivered('Fixture fresh reader completed.', old['parent']['sessionFile'])
                     workers = json.loads(state_path.read_text())['workers']
                     assert set(workers) == old_ids and all(worker['recipient']['sessionFile'] == fresh_session and
-                              not worker.get('readerAvailable') and not worker['paused'] for worker in workers.values())
+                              worker['readerAssignment']['grantId'] != old['grantId'] and not worker['paused']
+                              for worker in workers.values())
                     assert all(path.read_bytes() == before for path, before in held.items())
                     context = ' after graceful supervisor replacement' if model.reader_restart else (
                               ' after the old requester closed' if model.reader_departure else '')
-                    print(f'Native reader handoff{context}: {healthy_count} original reader(s), new requester, zero new panes, two held attempts unchanged.', flush=True)
+                    requester = 'same requester' if model.reader_restart_attached else 'new requester'
+                    print(f'Native reader handoff{context}: {healthy_count} original reader(s), {requester}, zero new panes, two held attempts unchanged.', flush=True)
                     return
                 until('reuse-only request has a precise no-reader result', lambda:
                       'No eligible existing fixture/reader reader is attached to this session. No pane started.' in
@@ -2011,6 +2030,7 @@ if __name__ == '__main__':
     parser.add_argument('--reader-multi-departure', action='store_true', help='reuse both readers of a finished queue after its requester closes')
     parser.add_argument('--reader-restart-baseline', action='store_true', help='reproduce loss of finished readers on graceful supervisor replacement')
     parser.add_argument('--reader-restart', action='store_true', help='reuse available readers after graceful supervisor replacement')
+    parser.add_argument('--reader-restart-attached', action='store_true', help='reuse finished readers while their original requester stays open through supervisor replacement')
     parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
     parser.add_argument('--reader-wait', action='store_true', help='wake an exact coordinator when its existing unsupervised readers settle')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
@@ -2065,7 +2085,8 @@ if __name__ == '__main__':
         model.file_retry_sent = False
         model.reader_multi = args.reader_multi
         model.reader_restart_baseline = args.reader_restart_baseline
-        model.reader_restart = args.reader_restart
+        model.reader_restart_attached = args.reader_restart_attached
+        model.reader_restart = args.reader_restart or model.reader_restart_attached
         model.reader_multi_departure = args.reader_multi_departure or model.reader_restart_baseline or model.reader_restart
         model.reader_departure = args.reader_departure or model.reader_multi_departure
         model.reader_handoff = args.reader_handoff or model.reader_departure
