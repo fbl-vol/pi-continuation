@@ -318,15 +318,18 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
         notice.id !== state.notices?.[notice.id]?.id || state.notices[notice.id].status !== 'sending') {
       return { accepted: false };
     }
-    const recipientWorker = Object.values(state.workers).find(w => w.role === 'owner' &&
-      w.sessionId === record.sessionId && w.coordinatorId === record.id);
+    const workerFor = saved => Object.values(saved.workers).find(w => w.sessionId === record.sessionId &&
+      (readerInbox ? w.paneId === paneId && w.sessionFile === record.sessionFile :
+        w.role === 'owner' && w.coordinatorId === record.id));
+    const recipientWorker = workerFor(state);
     const waiting = recipientWorker && state.ownerWaits?.[recipientWorker.workerId];
     if (record.role === 'owner' && (!recipientWorker || (reportMail && recipientWorker.stopped)))
       return { accepted: false, stale: true, id: notice.id };
-    const ownerProtected = async (saved, binding, wait) => (binding && (binding.paused || binding.stopped ||
+    const recipientProtected = async (saved, binding, wait) => (binding && (binding.paused || binding.stopped ||
       saved.routes[binding.route]?.paused || (await readObservation(root, binding.workerId)).hold)) ||
       ['user', 'released'].includes(wait?.kind) || (wait?.kind === 'child' && !wait.children.includes(notice.workerId));
-    if (!reportMail && (await ownerProtected(state, recipientWorker, waiting) ||
+    const inboxHeld = () => readerInbox && (decisionUI?.hold || decisionUI?.promptBlocked);
+    if (!reportMail && (await recipientProtected(state, recipientWorker, waiting) || inboxHeld() ||
         humanPending || uiPromptActive || !ctx.isIdle())) {
       // No receipt claimed or effect attempted: retryable, unlike post-acceptance rejection.
       return { accepted: false, deferred: true, id: notice.id };
@@ -342,8 +345,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       live = await snapshot(socketPath);
       await coordinatorCandidate(root, record.id, latest, live);
     } catch { return { accepted: false }; }
-    const latestWorker = Object.values(latest.workers).find(w => w.role === 'owner' &&
-      w.sessionId === record.sessionId && w.coordinatorId === record.id);
+    const latestWorker = workerFor(latest);
     const latestWait = latestWorker && latest.ownerWaits?.[latestWorker.workerId];
     const exactSession = () => {
       const current = currentSession(ctx);
@@ -355,7 +357,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
           latest.routes?.[notice.route]?.coordinator?.id !== record.id)) return { accepted: false };
     if (reportMail) {
       const paused = latest.paused || latest.routes?.[notice.route]?.paused ||
-        await ownerProtected(latest, latestWorker, latestWait);
+        await recipientProtected(latest, latestWorker, latestWait);
       const protectedInput = () => paused || uiPromptActive || decisionUI?.promptBlocked || decisionUI?.hold ||
         (ctx.isIdle() && (humanPending || generation !== version || currentSession(ctx).leaf !== now.leaf));
       const settled = isSettled(live.agents.find(agent => agent.pane_id === paneId));
@@ -393,7 +395,8 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       await confirmReportMail(ctx);
       return { accepted: true, id: notice.id, reportMail: true };
     }
-    if (latest.paused || latest.routes?.[notice.route]?.paused || await ownerProtected(latest, latestWorker, latestWait) ||
+    if (latest.paused || latest.routes?.[notice.route]?.paused ||
+        await recipientProtected(latest, latestWorker, latestWait) || inboxHeld() ||
         humanPending || uiPromptActive || !ctx.isIdle() || generation !== version || !exactSession() ||
         currentSession(ctx).leaf !== now.leaf) return { accepted: false };
     pi.sendMessage({ customType: 'pi-continuation-notice', display: true,

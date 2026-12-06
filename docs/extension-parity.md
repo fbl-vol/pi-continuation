@@ -135,6 +135,9 @@ in that pane. Chat text or a tool call alone is not consent. The confirmation
 has the same terminal-input trust boundary as other native Pi controls. Cancel
 creates no grant or launch; confirming does not register a supervising owner or
 authorize writers or subdelegation. Multi-reader work requires an explicit model.
+A worker manually joined to supervision can use the same path without a separate
+scope grant. The inbox is pinned to the same worker session; its worker, route
+and global pauses still apply.
 
 Each initial task gets one slot, up to eight, with additional already-confirmed
 tasks claimed by eligible readers after delivery of their preceding results. The

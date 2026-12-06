@@ -19,7 +19,8 @@ import { abandonLaunchApproval, abandonLaunchAssignment, activateReplacementEnro
   supervisorStartPath, transferRetainedWriterClaim, withSupervisorStartupFence } from './delegation.mjs';
 import { attentionContent } from './attention.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
-import { refillReader, findReusableReader, readerAvailableAfterDeparture, rememberReaderQueueCompletion } from './reader-queue.mjs';
+import { refillReader, findReusableReader, readerAvailableAfterDeparture, readerRequesterEligible,
+  rememberReaderQueueCompletion } from './reader-queue.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
 import { createAnnotations } from './annotations.mjs';
 import { displayName } from './status.mjs';
@@ -1100,7 +1101,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     const recipient = await coordinatorCandidate(root, grant.readerInboxId, state, live, paneId);
     if (recipient.role !== 'reader-inbox' || !sameOccupant(live.agents.find(agent => agent.pane_id === recipient.paneId), grant.parent) ||
         recipient.sessionId !== grant.parent.sessionId || recipient.sessionFile !== grant.parent.sessionFile ||
-        state.routes[recipient.workspaceId]?.paused) return { accepted: false };
+        state.routes[recipient.workspaceId]?.paused || !await readerRequesterEligible(root, state, grant))
+      return { accepted: false };
     const excluded = Object.keys(state.workers).filter(id => id !== binding.workerId);
     const candidate = await findReusableReader(root, state, live, grant.parent, grant.readerQueue.model, excluded, true);
     if (!isDeepStrictEqual(candidate, expected)) return { accepted: false };

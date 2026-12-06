@@ -10,6 +10,20 @@ async function optional(path) {
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
+export async function readerRequesterEligible(root, state, grant) {
+  const id = grant.requesterWorkerId;
+  if (id === undefined) return true; // Ordinary unsupervised inboxes have no worker binding.
+  const worker = isId(id) && state.workers[id];
+  const parent = grant.parent;
+  if (!worker || worker.paused || worker.stopped || state.paused || state.routes[worker.route]?.paused ||
+      !parent || ['paneId', 'terminalId', 'workspaceId', 'tabId', 'sessionId', 'sessionFile', 'cwd']
+        .some(key => parent[key] !== worker[key])) return false;
+  const observed = await readObservation(root, id).catch(() => undefined);
+  return !!observed && !observed.hold && !observed.bootstrapPending && !observed.taskQuestion &&
+    observed.session.id === worker.sessionId && observed.session.file === worker.sessionFile &&
+    !unresolvedDecisionAtStop(state.dispositions[id], observed.stop);
+}
+
 export const readerGrantId = (worker, launchGrantId) => worker.readerAssignment?.grantId ?? launchGrantId;
 
 export function readerResultAddress(notice, worker, stop) {
@@ -163,6 +177,7 @@ export async function refillReader(root, state, worker, live, allowed, send) {
   const queue = ready?.grant.readerQueue;
   if (!Array.isArray(queue?.tasks)) return;
   const { grant, report } = ready;
+  if (!await readerRequesterEligible(root, state, grant)) return;
   const tasks = [queue.initial?.[worker.workerId], ...queue.tasks].filter(Boolean);
   for (const task of tasks) {
     if (!isId(task.id)) return;

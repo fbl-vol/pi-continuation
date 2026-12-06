@@ -717,7 +717,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     }
     const coordinatorEntry = entries.filter(entry => entry.type === 'custom' &&
       entry.customType === 'pi-continuation-coordinator' && entry.data?.sessionId === session.id).at(-1)?.data;
-    if (session.id === supervisor.supervisorSession || (coordinatorEntry && coordinatorEntry.role !== 'owner')) {
+    const returningInboxWorker = coordinatorEntry?.role === 'reader-inbox' && recordAtStart &&
+      supervisor.workers[recordAtStart.workerId]?.sessionFile === session.file;
+    if (session.id === supervisor.supervisorSession ||
+        (coordinatorEntry && coordinatorEntry.role !== 'owner' && !returningInboxWorker)) {
       ctx.ui.notify('A supervisor or ordinary coordinator cannot become a worker', 'error'); return;
     }
     if (!delegated && !request && !ctx.isIdle()) {
@@ -1034,7 +1037,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   // supervisor review evidence, never permission by itself.
   return {
     restoreRegistration,
-    get registered() { return !!worker; }, get hold() { return hold; },
+    get registered() { return !!worker; }, get workerId() { return worker?.workerId; }, get hold() { return hold; },
     get interactionVersion() { return stopVersion; },
     flushObservations() { return pendingWrite; },
     launchEvidence(ctx) {

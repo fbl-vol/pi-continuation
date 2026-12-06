@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { atomicJson } from '../src/store.mjs';
+import { atomicJson, readJson } from '../src/store.mjs';
 import { findReusableReader, readerAvailableAfterDeparture, refillReader, rememberReaderQueueCompletion } from '../src/reader-queue.mjs';
 
 async function fixture(t) {
@@ -44,7 +44,7 @@ async function fixture(t) {
   state.workers = { [worker.workerId]: worker };
   const reusable = (requester = inbox, requested = model) => findReusableReader(root, state, live, requester, requested);
   const available = () => readerAvailableAfterDeparture(root, state, worker, live);
-  return { root, live, tasks, complete, receipt, run, reusable, available, worker, inbox, state };
+  return { root, live, tasks, complete, receipt, run, reusable, available, worker, inbox, state, grantId };
 }
 
 test('one delivered result frees one slot in the same reader, not the entire queue', async t => {
@@ -65,6 +65,35 @@ test('one delivered result frees one slot in the same reader, not the entire que
   await s.complete();
   await s.run(send);
   assert.deepEqual(sent, s.tasks.map(task => task.id));
+});
+
+test('a supervised requester must still be the exact unheld worker when a reader refills', async t => {
+  const s = await fixture(t);
+  const id = randomUUID();
+  const requester = { ...s.inbox, workerId: id, route: 'w1', paused: true };
+  s.state.workers[id] = requester;
+  const path = join(s.root, `delegation-${s.grantId}.json`);
+  await atomicJson(path, { ...await readJson(path), requesterWorkerId: id });
+  await s.complete();
+  const report = { outcome: 'unknown', stop: null, version: 1,
+    session: { id: requester.sessionId, file: requester.sessionFile } };
+  const observe = hold => atomicJson(join(s.root, `observation-${id}.json`), { ...report, hold });
+  await observe(false);
+  await s.run(() => assert.fail('an independently paused requester must not refill'));
+  requester.paused = false;
+  await observe(true);
+  await s.run(() => assert.fail('a locally held requester must not refill'));
+  await observe(false);
+  s.state.workers[id] = { ...requester, terminalId: 'replacement' };
+  await s.run(() => assert.fail('an altered requester must not refill'));
+  s.state.workers[id] = requester;
+  const sent = [];
+  await s.run(async (_root, intent) => {
+    sent.push(intent.id);
+    await s.receipt(intent.id);
+    return { accepted: true, id: intent.id };
+  });
+  assert.deepEqual(sent, [s.tasks[0].id]);
 });
 
 test('an uncertain send is not replayed or skipped on a later check', async t => {
