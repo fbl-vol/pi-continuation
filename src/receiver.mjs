@@ -9,7 +9,7 @@ import { withWorkerHandoff } from './ownership.mjs';
 import { spawnPath } from './delegation.mjs';
 import { unresolvedDecisionAtStop } from './policy.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
-import { readerGrantId, readerResultAddress } from './reader-queue.mjs';
+import { readerGrantId, readerRequesterEligible, readerResultAddress } from './reader-queue.mjs';
 
 // Never start this listener without an explicitly registered native worker session.
 export function receive(root, worker, pi, context, stopVersion, isHeld, retain) {
@@ -65,7 +65,7 @@ async function currentReaderRefill(root, state, binding, intent, observed) {
     grant.ownerToken === state.ownerToken && grant.readerInboxId === binding.recipient.id &&
     grant.parent?.sessionId === binding.recipient.sessionId && grant.parent?.sessionFile === binding.recipient.sessionFile &&
     typeof queue?.model === 'string' && queue.model === intent.model && Array.isArray(queue.tasks) &&
-    (matches(initial) || queue.tasks.some(matches)) &&
+    (matches(initial) || queue.tasks.some(matches)) && await readerRequesterEligible(root, state, grant) &&
     Object.values(state.notices).some(notice => notice.workerId === binding.workerId &&
       notice.stop === observed.stop && notice.kind === 'completion' && notice.status === 'sent' &&
       readerResultAddress(notice, binding, observed.stop));
