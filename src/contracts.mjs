@@ -15,10 +15,10 @@ import { readJson } from './store.mjs';
  *   sessionKind: string, sessionValue: string, pendingSession?: string}} NativeBinding
  * @typedef {NativeBinding & {workerId: string, route: string, checkpoint?: string,
  *   paused: boolean, reason?: string, role?: 'owner', coordinatorId?: string, displayLabel?: string,
- *   recipient?: NativeBinding & {id: string, role: 'owner'}}} WorkerBinding
+ *   recipient?: NativeBinding & {id: string, role: 'owner' | 'reader-inbox'}}} WorkerBinding
  * @typedef {{paused: boolean, coordinator?: NativeBinding & {id: string}, reason?: string}} Route
  * @typedef {{id: string, workerId: string, stop?: string, route: string, reportHash?: string,
- *   recipient?: NativeBinding & {id: string, role: 'owner'},
+ *   recipient?: NativeBinding & {id: string, role: 'owner' | 'reader-inbox'},
  *   kind: 'completion'|'handoff'|'blocker'|'decision', text: string,
  *   status: 'pending'|'sending'|'sent'|'stale'|'uncertain'|'resolved'}} Notice
  * @typedef {{id: string, workerId: string, stop: string, ownerToken: string,
@@ -100,8 +100,13 @@ export function decodeSupervisor(record) {
     if (worker.stopped === undefined && (worker.stoppedPaused !== undefined || worker.stopToken !== undefined)) invalid();
     if (worker.role !== undefined && (worker.role !== 'owner' || !isId(worker.coordinatorId))) invalid();
     if (worker.recipient !== undefined && (!object(worker.recipient) || !isId(worker.recipient.id) ||
-        worker.recipient.role !== 'owner' || !isId(worker.recipient.sessionId) ||
+        !['owner', 'reader-inbox'].includes(worker.recipient.role) || !isId(worker.recipient.sessionId) ||
         typeof worker.recipient.sessionFile !== 'string')) invalid();
+    if (worker.readerAssignment !== undefined && (worker.recipient?.role !== 'reader-inbox' ||
+        !object(worker.readerAssignment) || !isId(worker.readerAssignment.grantId) ||
+        !isId(worker.readerAssignment.stop) || !isId(worker.readerAssignment.previousRecipientId))) invalid();
+    if (worker.readerAvailable !== undefined &&
+        (!object(worker.readerAvailable) || !isId(worker.readerAvailable.ownerToken) || worker.recipient?.role !== 'reader-inbox')) invalid();
   }
   for (const name of ['handled', 'dispositions', 'budgets', 'repair', 'notices', 'inflight']) {
     if (version === 0 && state[name] == null) state[name] = {};
@@ -226,7 +231,7 @@ export function decodeSupervisor(record) {
           !/^[a-f0-9]{64}$/.test(notice.reportHash))) ||
         !Object.hasOwn(state.routes, notice.route) ||
         (notice.recipient !== undefined && (!object(notice.recipient) || !isId(notice.recipient.id) ||
-          notice.recipient.role !== 'owner' || !isId(notice.recipient.sessionId))) ||
+          !['owner', 'reader-inbox'].includes(notice.recipient.role) || !isId(notice.recipient.sessionId))) ||
         !['completion', 'handoff', 'blocker', 'decision'].includes(notice.kind) ||
         !['pending', 'sending', 'sent', 'stale', 'uncertain', 'resolved', 'archived'].includes(notice.status)) invalid();
     if (notice.unsentRecipient !== undefined && (version !== 2 || notice.kind !== 'blocker' ||

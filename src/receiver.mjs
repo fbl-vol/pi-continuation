@@ -9,6 +9,7 @@ import { withWorkerHandoff } from './ownership.mjs';
 import { spawnPath } from './delegation.mjs';
 import { unresolvedDecisionAtStop } from './policy.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
+import { readerGrantId, readerResultAddress } from './reader-queue.mjs';
 
 // Never start this listener without an explicitly registered native worker session.
 export function receive(root, worker, pi, context, stopVersion, isHeld, retain) {
@@ -24,6 +25,16 @@ export async function accept(root, worker, action, ctx, pi, stopVersion = () => 
   if (!action || !isId(action.id)) return { accepted: false, reason: 'invalid action' };
   const initial = await readSupervisor(root);
   const binding = initial.workers?.[worker.workerId];
+  if (action.type === 'reader-check') {
+    const observation = await readObservation(root, worker.workerId);
+    const session = currentSession(ctx);
+    return { accepted: action.ownerToken === initial.ownerToken && action.workerId === worker.workerId &&
+      binding?.recipient?.role === 'reader-inbox' && !initial.paused && !initial.routes[binding.route]?.paused &&
+      !binding.paused && !binding.stopped && !observation.hold && !isHeld() && ctx.isIdle() &&
+      observation.outcome === 'completed' && observation.stop === action.stop && observation.version === stopVersion() &&
+      session.id === binding.sessionId && session.file === binding.sessionFile && session.leaf === observation.session.leaf &&
+      !!ctx.model && `${ctx.model.provider}/${ctx.model.id}` === action.model };
+  }
   try {
     // Conservatively spend rollback eligibility on any addressed delivery attempt,
     // even if later stop/approval checks reject it. Hold the fence through send.
@@ -35,7 +46,33 @@ export async function accept(root, worker, action, ctx, pi, stopVersion = () => 
   }
 }
 
+// A refill is new work from a finite, confirmed queue, not a generic resume.
+// Let the existing exact-stop receiver own the one-use claim and injection.
+async function currentReaderRefill(root, state, binding, intent, observed) {
+  if (!isId(intent.grantId) || !binding?.delegationId || binding.stopped || binding.recipient?.role !== 'reader-inbox' ||
+      intent.workerId !== binding.workerId || intent.stop !== observed.stop ||
+      observed.taskQuestion || state.inflight[binding.workerId] ||
+      unresolvedDecisionAtStop(state.dispositions[binding.workerId], observed.stop)) return false;
+  const spawn = await readJson(spawnPath(root, binding.delegationId));
+  const grant = await readJson(join(root, `delegation-${intent.grantId}.json`));
+  const queue = grant.readerQueue;
+  const initial = queue?.initial?.[binding.workerId];
+  const matches = task => task?.id === intent.id && task.text === intent.task;
+  return spawn.status === 'dispatched' && spawn.role === 'read-only' && spawn.workerId === binding.workerId &&
+    readerGrantId(binding, spawn.grantId) === intent.grantId &&
+    (spawn.grantId === grant.id || initial) && spawn.child?.sessionId === binding.sessionId && spawn.child?.sessionFile === binding.sessionFile &&
+    grant.id === intent.grantId && grant.role === 'read-only' && !grant.revoked &&
+    grant.ownerToken === state.ownerToken && grant.readerInboxId === binding.recipient.id &&
+    grant.parent?.sessionId === binding.recipient.sessionId && grant.parent?.sessionFile === binding.recipient.sessionFile &&
+    typeof queue?.model === 'string' && queue.model === intent.model && Array.isArray(queue.tasks) &&
+    (matches(initial) || queue.tasks.some(matches)) &&
+    Object.values(state.notices).some(notice => notice.workerId === binding.workerId &&
+      notice.stop === observed.stop && notice.kind === 'completion' && notice.status === 'sent' &&
+      readerResultAddress(notice, binding, observed.stop));
+}
+
 async function currentDecision(root, state, binding, intent, observed) {
+  if (intent.type === 'reader-refill') return currentReaderRefill(root, state, binding, intent, observed);
   if (intent.type === 'task-question-answer') {
     const owner = state.workers[intent.sourceWorkerId];
     const wait = state.ownerWaits[intent.sourceWorkerId];
@@ -93,6 +130,9 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
       session.file !== worker.sessionFile) {
     return { accepted: false, reason: 'stale or paused' };
   }
+  const modelMatches = () => intent.type !== 'reader-refill' ||
+    (ctx.model && `${ctx.model.provider}/${ctx.model.id}` === intent.model);
+  if (!modelMatches()) return { accepted: false, reason: 'requested reader model changed' };
   // A crash between receipt persistence and send is ambiguous: the supervisor
   // must suspend and inspect rather than repeat this action.
   try { await claim(join(root, `receipt-${action.id}.json`), { id: action.id, status: 'accepted' }); }
@@ -112,10 +152,12 @@ async function acceptOwned(root, worker, action, ctx, pi, stopVersion, isHeld, h
       latestObservation.hold || latestObservation.version !== version ||
       latestObservation.stop !== action.stop || latestObservation.session.id !== session.id ||
       latestObservation.session.file !== session.file || latestObservation.session.leaf !== session.leaf ||
-      !ctx.isIdle() || currentSession(ctx).leaf !== session.leaf || isHeld() || stopVersion() !== version) {
+      !ctx.isIdle() || currentSession(ctx).leaf !== session.leaf || isHeld() || stopVersion() !== version || !modelMatches()) {
     return { accepted: false, reason: 'session changed after receipt' };
   }
-  const content = intent.type === 'task-question-answer' ?
+  const content = intent.type === 'reader-refill' ?
+    `Next read-only task from your approved reader queue (action ${action.id}). This grants no scope beyond the exact task.\n\n${intent.task}` :
+    intent.type === 'task-question-answer' ?
     `Answer to your exact task question (action ${action.id}). Use it only within the existing approved assignment; ` +
     `it grants no new approval or scope.\n\n${intent.answer}` : intent.type === 'owner-decision' ?
     `Decision submitted in your exact coordinating owner pane (action ${action.id}). Apply only the selected scope within the existing assignment. ` +

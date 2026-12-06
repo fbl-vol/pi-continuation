@@ -15,6 +15,7 @@ import { currentSession } from './session.mjs';
 import { unresolvedDecisionAtStop } from './policy.mjs';
 import { agreedLaunchScope, managedCheckpointPath } from './checkpoint.mjs';
 import { isSettled, request, sameOccupant, snapshot } from './herdr.mjs';
+import { findReusableReader } from './reader-queue.mjs';
 import { listenJson, ownerAlive, sendAction, supportsAssignmentAbandonment } from './ipc.mjs';
 import { observationOperations } from './diagnostics.mjs';
 
@@ -384,6 +385,7 @@ export async function delegationAuthority(root, reference, binding, commandEvide
   if (!['writer', 'read-only'].includes(role)) refuse('Delegation has no explicit role boundary');
   let inheritedRecipient, launchAttempt;
   if (reference.spawnId) {
+    if (grant.chatReader) refuse('A chat-authorized reader cannot delegate');
     const parent = await readJson(spawnPath(root, reference.spawnId));
     const launchOwner = grant.ownerLaunch && parent.role === 'owner';
     if (parent.grantId !== grant.id || (grant.ownerLaunch ? !launchOwner : !['writer', 'read-only'].includes(parent.role)) ||
@@ -476,7 +478,10 @@ export async function delegatedStart(root, id, record, state, live) {
   if (authority.recovery) await requireSettledRecoveryEffects(root, authority, id);
   if (Object.values(state.workers).some(w => w.paneId === record.paneId || w.sessionId === record.sessionId))
     refuse('Delegated enrollment cannot replace or reactivate an existing worker');
-  if (spawn.recipient && (!state.workers[spawn.parentWorkerId] ||
+  if (grant.chatReader) {
+    if (!matchesChatLaunch(grant.chatReader, spawn) || !grant.readerInboxId || spawn.recipient?.id !== grant.readerInboxId)
+      refuse('Reader enrollment does not match the confirmed assignment and inbox');
+  } else if (spawn.recipient && (!state.workers[spawn.parentWorkerId] ||
       state.workers[spawn.parentWorkerId].recipient?.id !== spawn.recipient.id &&
       state.workers[spawn.parentWorkerId].coordinatorId !== spawn.recipient.id))
     refuse('Delegated owner recipient changed');
@@ -2020,6 +2025,8 @@ export async function recoverHeldEnrollment({ root, socketPath, paneId, ctx, id,
 }
 
 const modelRef = model => model && `${model.provider}/${model.id}`;
+const matchesChatLaunch = (approved, { role, task, key, model }) => role === 'read-only' && model === approved.model &&
+  approved.launches.some(launch => launch.task === task && launch.key === key);
 
 async function selectDelegateModel(ctx, requested) {
   const models = await ctx.modelRegistry.getAvailable();
@@ -2051,6 +2058,9 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
       return replacementWriterAuthority(root, await readJson(spawnPath(root, replacementId)), state, await readSnapshot(socketPath), 'launch');
     } : () => delegationAuthority(root, reference, parent, commandEvidence);
   const authority = await authorityForParent();
+  const chatReader = authority.grant.chatReader;
+  if (chatReader && (ownerLaunch || !matchesChatLaunch(chatReader, { role, task, key, model })))
+    refuse('Launch does not match the confirmed reader assignment');
   if (role === 'writer' && authority.role === 'read-only') refuse('Read-only delegates cannot create writers');
   if (authority.recovery) await requireSettledRecoveryEffects(root, authority);
   if (ownerLaunch ? !authority.grant.ownerLaunch || reference.spawnId || task !== authority.grant.scope :
@@ -2109,15 +2119,16 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   }
   const parentWorker = Object.values(authority.state.workers).find(w => w.sessionId === parent.sessionId &&
     w.paneId === parent.paneId);
-  const recipient = ownerLaunch ? undefined : parentWorker?.recipient ?? (parentWorker?.role === 'owner' ?
-    { id: parentWorker.coordinatorId } : undefined);
+  const readerInboxId = authority.grant.readerInboxId;
+  const recipient = readerInboxId ? { id: readerInboxId } : ownerLaunch ? undefined :
+    parentWorker?.recipient ?? (parentWorker?.role === 'owner' ? { id: parentWorker.coordinatorId } : undefined);
   const resumingClose = !!retry?.recoveringClose;
   const confirmedRetry = !!retry && confirmedRetryAbandonment(authority.grant, retry);
   if (retryAbandonAssignment && (!ownerLaunch || !retry || resumingClose || authority.grant.closeAssignment ||
       retry.closeRequested || retry.abandonRequested)) refuse('Prior launch cannot adopt the abandonment choice');
   const spawn = retry ?? { id, grantId: authority.grant.id, authority: reference, ownerToken: authority.ownerToken,
     parent, role, key, task, status: 'prepared', at: new Date().toISOString(),
-    ...(recipient ? { recipient, parentWorkerId: parentWorker.workerId } : {}) };
+    ...(recipient ? { recipient } : {}), ...(recipient && parentWorker ? { parentWorkerId: parentWorker.workerId } : {}) };
   if (selectedModel) spawn.model = selectedModel;
   if (!retry) await claim(spawnPath(root, id), spawn);
   const save = async status => { spawn.status = status; await atomicJson(spawnPath(root, id), spawn); };
@@ -2586,7 +2597,7 @@ async function startSupervisor(root, socketPath, ctx, parent, scope, allowed) {
 
 export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = process.env.HERDR_SOCKET_PATH,
   paneId = process.env.HERDR_PANE_ID, delegationId = process.env.PI_CONTINUATION_SPAWN,
-  resumeGrantId = process.env.PI_CONTINUATION_OWNER_RESUME, registerOwner, replaceOwner, restoreCoordinator } = {}) {
+  resumeGrantId = process.env.PI_CONTINUATION_OWNER_RESUME, registerOwner, replaceOwner, restoreCoordinator, registerReaderInbox } = {}) {
   async function adoptRetainedAssignment(action, ctx, prior) {
     if (!isId(action.id) || action.workerId !== prior.workerId) return { accepted: false };
     const ticket = await readJson(spawnPath(root, action.id));
@@ -3088,20 +3099,122 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     pi.appendEntry('pi-continuation-delegation', { grantId: id, sessionId: parent.sessionId });
     ctx.ui.notify('Scoped delegation authorized; this planning session need not enroll as a worker', 'info');
   }
+  let readerInput;
+  let readerTurn;
+  async function confirmChatReader(ctx, args, version, signal) {
+    const turn = readerTurn;
+    if (!registerReaderInbox || !turn || turn.used || args.role !== 'read-only' || worker.registered || worker.hold || worker.promptBlocked)
+      refuse('No scoped delegation grant; brainstorming or tool text is not delegation authority');
+    turn.used = true;
+    const session = currentSession(ctx);
+    const eligible = () => readerTurn === turn && generation === version && !signal?.aborted &&
+      currentSession(ctx).id === session.id && currentSession(ctx).file === session.file &&
+      !worker.registered && !worker.hold && !worker.promptBlocked;
+    const state = await readSupervisor(root);
+    const live = await snapshot(socketPath);
+    const parent = nativeBinding(live.agents.find(agent => agent.pane_id === paneId), session, ctx.cwd);
+    const { task, key, model, additionalReaders = [], followUps = [], reuseOnly = false } = args;
+    const initial = [task, ...additionalReaders];
+    const tasks = [...initial, ...followUps];
+    if (((tasks.length > 1 || reuseOnly) && !model) || tasks.some(text => !text.trim()) ||
+        new Set(tasks.map(text => text.trim())).size !== tasks.length)
+      refuse('A reader queue needs an explicit model and distinct, nonempty tasks');
+    const selectedModel = model ? await selectDelegateModel(ctx, model) : undefined;
+    const reusable = [];
+    const launches = [];
+    const firstTasks = {};
+    const waiting = [];
+    const chooseReader = async (saved, snapshot, excluded) => selectedModel &&
+      (await findReusableReader(root, saved, snapshot, parent, selectedModel, excluded) ??
+        await findReusableReader(root, saved, snapshot, parent, selectedModel, excluded, true));
+    for (const [i, text] of initial.entries()) {
+      const reuse = await chooseReader(state, live, reusable.map(reader => reader.workerId));
+      if (reuse) {
+        reusable.push(reuse);
+        firstTasks[reuse.workerId] = { id: randomUUID(), text };
+      } else if (reuseOnly) waiting.push(text);
+      else launches.push({ task: text, key: initial.length === 1 ? key : `${key.slice(0, 110)}/${i + 1}` });
+    }
+    if (reuseOnly && !reusable.length)
+      refuse(`No eligible existing ${selectedModel} reader is attached to this session. No pane started.`);
+    const grant = { id: randomUUID(), parent, cwd: await realpath(ctx.cwd), scope: turn.text, role: 'read-only',
+      ownerToken: state.ownerToken, supervisorSession: state.supervisorSession, revoked: false,
+      chatReader: { model: selectedModel, launches }, readerReuse: reusable,
+      ...(reusable.length || followUps.length ? { readerQueue: { model: selectedModel, initial: firstTasks,
+        tasks: [...waiting, ...followUps].map(text => ({ id: randomUUID(), text })) } } : {}) };
+    await delegationOwner(root, grant);
+    if (state.routes[parent.workspaceId]?.paused || !eligible()) refuse('Reader launch is paused or the request changed');
+    const assignments = tasks.map((text, i) => `${i + 1}. ${text}`).join('\n');
+    const count = reusable.length + launches.length;
+    const title = count > 1 ? `Run this read-only queue in ${count} readers?` :
+      reusable.length ? 'Reuse your existing read-only reader?' :
+        followUps.length ? 'Run this read-only queue in one reader?' : 'Start this read-only reader?';
+    const moved = reusable.filter(reader => state.workers[reader.workerId].recipient.sessionId !== parent.sessionId);
+    const handoff = moved.length ? `\n${moved.length} reader(s) from finished earlier requests will return future results here.` : '';
+    const confirmed = await worker.confirmDelegation(ctx, title,
+      `Your request:\n${turn.text}\n\n${reusable.length} existing; ${launches.length} new.${handoff}\n\nTasks:\n${assignments}\n\nModel: ${selectedModel ?? 'Pi default'}`);
+    if (!confirmed || !eligible()) refuse('Reader launch was not confirmed. No reader started.');
+    await delegationOwner(root, grant);
+    if (!eligible()) refuse('The requesting session changed. No reader started.');
+    const inbox = await registerReaderInbox(ctx);
+    if (!eligible() || !sameSession(session, inbox)) refuse('The requesting session changed. No reader started.');
+    grant.readerInboxId = inbox.id;
+    const current = await readSupervisor(root);
+    const latest = await snapshot(socketPath);
+    const checked = [];
+    for (const reuse of reusable) {
+      if (!isDeepStrictEqual(reuse, await chooseReader(current, latest, checked)))
+        refuse('An existing reader changed. No task was assigned and no replacement was started.');
+      checked.push(reuse.workerId);
+    }
+    if (!eligible()) refuse('The requesting session changed. No task was assigned.');
+    await claim(grantPath(root, grant.id), grant);
+    return { grantId: grant.id, ownerToken: grant.ownerToken, reusable, launches, model: selectedModel, eligible };
+  }
   pi.registerTool({
     name: 'continuation_spawn', label: 'Delegate supervised worker', executionMode: 'sequential',
-    description: 'Create one new Herdr Pi worker, verify its saved-session identity, enroll with the intended running supervisor BEFORE sending its assignment. Requires a human scope grant via /continuation or inherited delegated grant. Stable key identifies one assignment; rejected/uncertain attempts are held, never blindly retry or change the key. Does not create supervisors or activate paused scopes.',
-    promptGuidelines: [delegationInstructions, 'Use continuation_spawn only for explicitly authorized delegation, never brainstorming. Keep the same key for an assignment; inspect held attempts instead of retrying.'],
+    description: 'Delegate verified Herdr Pi work under an existing scoped grant or one native confirmation for an explicitly requested read-only assignment in ordinary chat. Reuse an eligible reader from the same requesting session when possible; otherwise enroll a new worker before dispatch. Optional follow-up tasks reuse that same reader. Never retries an uncertain effect or activates paused scopes.',
+    promptGuidelines: [delegationInstructions, 'Use continuation_spawn only for explicitly requested delegation, never brainstorming. An ordinary chat turn is not itself a grant. Keep the same key for an assignment; inspect held attempts instead of retrying.'],
     parameters: Type.Object({ key: Type.String({ minLength: 1, maxLength: 120 }),
       task: Type.String({ minLength: 1, maxLength: 16000 }), role: Type.Union([Type.Literal('writer'), Type.Literal('read-only')]),
-      model: Type.Optional(Type.String({ minLength: 1, description: 'Requested Pi model: exact provider/modelId or a unique exact modelId. Omit for normal Pi startup selection. When the user requests a model, pass its Pi ID rather than relying on the default or substituting another model.' })) }),
+      model: Type.Optional(Type.String({ minLength: 1, description: 'Requested Pi model: exact provider/modelId or a unique exact modelId. Omit for normal Pi startup selection. When the user requests a model, pass its Pi ID rather than relying on the default or substituting another model.' })),
+      reuseOnly: Type.Optional(Type.Boolean({ description: 'If the user asked to reuse readers without creating panes, never start a new one. Requires an explicit model.' })),
+      additionalReaders: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 900 }), { minItems: 1, maxItems: 7,
+        description: 'For an explicit-model read-only queue, one initial task per extra reader, up to eight total including task.' })),
+      followUps: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 900 }), { minItems: 1, maxItems: 16,
+        description: 'For a read-only queue, subsequent tasks to assign to whichever reader finishes next. The whole list is confirmed once.' })) }),
     execute: async (_call, args, signal, _update, ctx) => {
       if (ctx.mode !== 'tui' || !socketPath || !paneId) refuse('Herdr Pi TUI required');
       const version = generation;
-      const ref = reference(ctx);
-      if (!ref) refuse('No scoped delegation grant; brainstorming or tool text is not delegation authority');
-      const result = await spawnDelegated({ root, socketPath, paneId, ctx, reference: ref, ...args, signal,
-        allowed: () => generation === version && !worker.hold && !worker.promptBlocked });
+      const existing = reference(ctx);
+      const spawn = (reference, launch, allowed) => spawnDelegated({ root, socketPath, paneId, ctx,
+        reference, ...launch, signal, allowed });
+      let result;
+      if (existing) {
+        if (args.followUps || args.additionalReaders || args.reuseOnly)
+          refuse('Reader queue confirmation is only available from ordinary chat');
+        result = await spawn(existing, args, () => generation === version && !worker.hold && !worker.promptBlocked);
+      } else {
+        const approved = await confirmChatReader(ctx, args, version, signal);
+        const reference = { grantId: approved.grantId };
+        const results = [];
+        for (const reader of approved.reusable) {
+          if (!approved.eligible()) break;
+          try {
+            const reply = await sendAction(root, { type: 'reader-assign', grantId: approved.grantId,
+              ownerToken: approved.ownerToken, workerId: reader.workerId }, 'supervisor', { timeoutMs: 15000 });
+            results.push({ status: reply.accepted ? 'queued' : 'not assigned', workerId: reader.workerId, reused: true });
+          } catch (error) {
+            results.push({ status: 'assignment not confirmed', workerId: reader.workerId, reason: error.message });
+          }
+        }
+        for (const launch of approved.launches) {
+          if (!approved.eligible()) break;
+          try { results.push(await spawn(reference, { ...launch, model: approved.model, role: 'read-only' }, approved.eligible)); }
+          catch (error) { results.push({ status: 'not confirmed', key: launch.key, reason: error.message }); }
+        }
+        result = results.length === 1 ? results[0] : { readers: results };
+      }
       return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
     },
   });
@@ -3110,12 +3223,18 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
   const parallelScope = text => /^start ([^\r\n]+) separately[.!]?$/i.exec(text?.trim() ?? '')?.[1]?.trim();
   pi.on('input', (event, ctx) => {
     if (event.source !== 'extension') generation++;
-    queueInput = queueTurn = undefined;
+    queueInput = queueTurn = readerInput = readerTurn = undefined;
+    if (event.source === 'interactive' && ctx.mode === 'tui' && ctx.isIdle() && socketPath && paneId &&
+        process.env.HERDR_ENV === '1' && !worker.registered && Buffer.byteLength(event.text) <= 8000)
+      readerInput = event.text;
     if (event.source === 'interactive' && ctx.mode === 'tui' && ctx.isIdle() && socketPath && paneId &&
         process.env.HERDR_ENV === '1' && !worker.registered &&
         (queueRequest(event.text) || parallelScope(event.text))) queueInput = event.text;
   });
   pi.on('before_agent_start', event => {
+    readerTurn = readerInput && event.messageType === 'user' && event.prompt === readerInput ?
+      { text: readerInput, used: false } : undefined;
+    readerInput = undefined;
     queueTurn = event.messageType === 'user' && event.prompt === queueInput ? queueInput : undefined;
     queueInput = undefined;
     if (queueTurn) return { message: { customType: 'pi-continuation-planning-request', display: false,
@@ -3124,7 +3243,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
   });
   pi.on('agent_settled', async (event, ctx) => {
     const text = queueTurn;
-    queueInput = queueTurn = undefined;
+    queueInput = queueTurn = readerInput = readerTurn = undefined;
     if (!text || event.aborted || worker.registered || worker.promptBlocked) return;
     const session = currentSession(ctx);
     const version = generation;
@@ -3157,6 +3276,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
   pi.on('ui_prompt_start', () => { if (!worker.confirming) generation++; });
   pi.on('session_start', async (event, ctx) => {
     generation++;
+    readerInput = readerTurn = undefined;
     stopInput?.();
     if (ctx.mode === 'tui' && paneId && socketPath) stopInput = ctx.ui.onTerminalInput?.(data => {
       if (!worker.confirming || data === '\u001b') generation++;

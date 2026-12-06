@@ -73,13 +73,68 @@ class Model(BaseHTTPRequestHandler):
             answer = READER_WAITS[0]
         elif self.server.reader_wait and 'Continue the already approved assignment' in last_json:
             answer = READER_WORK_DONE if READER_WAITS[1] in json.dumps(messages) else READER_WAITS[1]
-        elif self.server.delegate_model and last['role'] == 'user' and 'Start a fixture reader on ' in last_json:
-            requested = 'fixture/missing' if 'fixture/missing' in last_json else 'fixture/reader'
-            tool = ('continuation_spawn', dict(key='model-reader', task=REVIEW_TASK, role='read-only', model=requested))
-        elif self.server.delegate_model and last.get('tool_call_id') == 'fixture-continuation_spawn':
-            answer = 'Fixture requester observed the delegation result.'
+        elif self.server.ordinary_delegate and attention:
+            text = last['content']
+            if isinstance(text, list):
+                text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
+            for report in json.loads(text.rsplit('\n\n', 1)[-1]):
+                if report.get('finalReply') in ('Fixture reader ran on reader.', 'Fixture second read completed.',
+                                                'Fixture reused reader completed.', 'Fixture extra slot completed.',
+                                                'Fixture shared refill completed.', 'Fixture old reader completed.',
+                                                'Fixture fresh reader completed.', 'Fixture old sibling completed.',
+                                                'Fixture fresh sibling completed.') and report.get('coordinatorBound'):
+                    tool = ('continuation_disposition', dict(workerId=report['id'], stop=report['stop'],
+                                 action='notify', kind='completion', evidence=report['finalReply'], reportHash=report['reportHash']))
+                    break
+        elif self.server.reader_fresh_held and last['role'] == 'user' and 'Run the old healthy slot.' in last_json:
+            answer = 'Fixture old reader completed.'
+        elif self.server.reader_fresh_held and last['role'] == 'user' and 'Prepare the older read-only queue fixture.' in last_json:
+            args = dict(key='old-reader-queue', task='Run the old healthy slot.', role='read-only',
+                        model='fixture/reader', additionalReaders=['Fixture held reader A.', 'Fixture held reader B.'])
+            if self.server.reader_handoff:
+                args.update(task='Fixture held reader A.', additionalReaders=['Fixture held reader B.'])
+            tool = ('continuation_spawn', args)
+        elif self.server.reader_multi_departure and last['role'] == 'user' and 'Run the old sibling slot.' in last_json:
+            answer = 'Fixture old sibling completed.'
+        elif self.server.reader_handoff and last['role'] == 'user' and 'Prepare a completed reader for handoff.' in last_json:
+            args = dict(key='old-healthy-reader', task='Run the old healthy slot.', role='read-only', model='fixture/reader')
+            if self.server.reader_multi_departure:
+                args['additionalReaders'] = ['Run the old sibling slot.']
+            tool = ('continuation_spawn', args)
+        elif self.server.reader_fresh_held and last['role'] == 'user' and 'Run the fresh bounded slot.' in last_json:
+            answer = 'Fixture fresh reader completed.'
+        elif self.server.reader_multi_departure and last['role'] == 'user' and 'Run the fresh sibling slot.' in last_json:
+            answer = 'Fixture fresh sibling completed.'
+        elif self.server.reader_fresh_held and last['role'] == 'user' and 'Use an eligible reader from this fresh pane.' in last_json:
+            args = dict(key='fresh-reader-queue', task='Run the fresh bounded slot.', role='read-only', model='fixture/reader')
+            if 'Do not create a pane.' in last_json:
+                args['reuseOnly'] = True
+            if self.server.reader_multi_departure:
+                args['additionalReaders'] = ['Run the fresh sibling slot.']
+            tool = ('continuation_spawn', args)
+        elif self.server.reader_refill and 'Next read-only task from your approved reader queue' in last_json:
+            answer = ('Fixture reused reader completed.' if 'Read a newly requested synthetic record.' in last_json else
+                      'Fixture shared refill completed.' if 'Read the shared follow-up record.' in last_json else
+                      'Fixture second read completed.')
+        elif self.server.reader_multi and last['role'] == 'user' and "Read a second slot's synthetic record." in last_json:
+            answer = 'Fixture extra slot completed.'
+        elif self.server.reader_refill and last['role'] == 'user' and 'Reuse my fixture reader from the completed queue.' in last_json:
+            args = dict(key='reuse-reader', task='Read a newly requested synthetic record.', role='read-only', model='fixture/reader')
+            if self.server.reader_multi:
+                args.update(additionalReaders=["Read a second slot's synthetic record."], followUps=['Read the shared follow-up record.'])
+            else:
+                args['reuseOnly'] = True
+            tool = ('continuation_spawn', args)
         elif self.server.delegate_model and REVIEW_TASK in last_json and last['role'] == 'user':
             answer = f"Fixture reader ran on {request['model']}."
+        elif self.server.delegate_model and last['role'] == 'user' and 'Start a fixture reader on ' in last_json:
+            requested = 'fixture/missing' if 'fixture/missing' in last_json else 'fixture/reader'
+            args = dict(key='model-reader', task=REVIEW_TASK, role='read-only', model=requested)
+            if self.server.reader_refill:
+                args['followUps'] = ['Read the next synthetic record.']
+            tool = ('continuation_spawn', args)
+        elif self.server.delegate_model and last.get('tool_call_id') == 'fixture-continuation_spawn':
+            answer = 'Fixture requester observed the delegation result.'
         elif self.server.enrollment_reply in ('restart-unenrolled', 'restart-committed') and last['role'] == 'user' and 'Start fixture delegation now.' in last_json:
             tool = ('continuation_spawn', dict(key='restart-writer', task=WRITER_TASK, role='writer'))
         elif self.server.file_prerequisite and attention:
@@ -178,6 +233,8 @@ class Model(BaseHTTPRequestHandler):
                 self.server.allow_writer if writer else self.server.allow_response)
         if self.server.reader_wait and reader is not None:
             gate = self.server.release_reader[reader]
+        if self.server.reader_multi and answer == 'Fixture extra slot completed.':
+            gate = self.server.release_reader[0]
         if not gate.wait(55):
             self.send_error(504)
             return
@@ -274,7 +331,7 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
-    if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart:
+    if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart or model.reader_fresh_held:
         hook = root/'continuation-fault.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
 const { existsSync, readFileSync, writeFileSync } = require('node:fs');
@@ -322,6 +379,14 @@ Socket.prototype.write = function (chunk, ...args) {
       return write.call(this, chunk, ...args);
     }
   }
+  if (process.env.FIXTURE_READER_HELD === '1' && typeof chunk === 'string' && /^\{"type":"enroll(?:-if-unstarted)?",/.test(chunk)) {
+    const { id } = JSON.parse(chunk);
+    const ticket = JSON.parse(readFileSync(join(process.env.HOME, '.pi-continuation', `spawn-${id}.json`)));
+    if (ticket.role === 'read-only' && ticket.task.startsWith('Fixture held reader ')) {
+      queueMicrotask(() => this.emit('error', new Error('Fixture reader enrollment reply unavailable')));
+      return true;
+    }
+  }
   if (process.env.FIXTURE_ENROLLMENT_REPLY && typeof chunk === 'string' && /^\{"type":"enroll(?:-if-unstarted)?",/.test(chunk)) {
     const { id, type } = JSON.parse(chunk);
     const ticket = JSON.parse(readFileSync(join(process.env.HOME, '.pi-continuation', `spawn-${id}.json`)));
@@ -353,6 +418,7 @@ Socket.prototype.write = function (chunk, ...args) {
 };
 ''')
         env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_ENROLLMENT_REPLY=model.enrollment_reply or '',
+                   FIXTURE_READER_HELD='1' if model.reader_fresh_held else '',
                    FIXTURE_OWNER_RESUME_REPLY=model.owner_resume_reply or '',
                    FIXTURE_REPLACEMENT_ENROLLMENT_RESTART=model.replacement_enrollment_restart or '',
                    FIXTURE_ENROLLMENT_MARKER=str(root/'enrollment-fault-id'))
@@ -391,6 +457,14 @@ Socket.prototype.write = function (chunk, ...args) {
           async execute(_id, _args, _sig, _update, ctx) {
             const allowed = await ctx.ui.confirm('Fixture permission?', 'This is unrelated to supplying files.');
             return { content: [{ type: 'text', text: allowed ? 'Allowed' : 'Denied' }] };
+          }
+        });''')
+    if model.ordinary_delegate:
+        (profile/'extensions').mkdir(exist_ok=True)
+        (profile/'extensions/fixture-input-source.js').write_text('''import { appendFileSync } from 'node:fs';
+        export default pi => pi.on('input', (event) => {
+          if (event.text.startsWith('Start a fixture reader on ')) {
+            appendFileSync(process.env.HOME + '/fixture-input-source.jsonl', JSON.stringify(event) + '\\n');
           }
         });''')
     (profile/'settings.json').write_text(json.dumps(dict(packages=[str(package)], defaultProvider='fixture',
@@ -724,6 +798,238 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert binding['role'] == 'owner' and binding['coordinatorId'] == record['id']
                 assert binding['sessionId'] == record['sessionId'] and binding['sessionFile'] == record['sessionFile']
                 print('Native manual owner passed: registration and join separately confirmed for the same exact session', flush=True)
+                return
+            if model.reader_fresh_held:
+                def entries():
+                    return {path: json.loads(path.read_text()) for path in
+                            state_dir.glob('spawn-????????-????-????-????-????????????.json')}
+                def delivered(text, session_file):
+                    journal = Path(session_file)
+                    return journal.exists() and any(entry.get('customType') == 'pi-continuation-report-mail' and
+                        text in entry.get('content', '') for entry in map(json.loads, journal.read_text().splitlines()))
+                cli('pane', 'send-text', planner, 'Prepare the older read-only queue fixture.')
+                cli('pane', 'send-keys', planner, 'enter')
+                old_count = 2 if model.reader_handoff else 3
+                until('confirm older queue', lambda: f'Run this read-only queue in {old_count} readers?' in ' '.join(visible(planner).split()))
+                cli('pane', 'send-keys', planner, 'enter')
+                until('two native enrollment attempts become held', lambda: sum(ticket['status'] == 'held'
+                      for ticket in entries().values()) == 2, 60)
+                healthy_count = 2 if model.reader_multi_departure else 1
+                if model.reader_handoff:
+                    until('old holds are settled', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                    cli('pane', 'send-text', planner, 'Prepare a completed reader for handoff.')
+                    cli('pane', 'send-keys', planner, 'enter')
+                    title = 'Run this read-only queue in 2 readers?' if model.reader_multi_departure else 'Start this read-only reader?'
+                    until('confirm separate healthy queue', lambda: title in ' '.join(visible(planner).split()))
+                    cli('pane', 'send-keys', planner, 'enter')
+                    until('separate healthy queue dispatches', lambda: sum(ticket['status'] == 'dispatched'
+                          for ticket in entries().values()) == healthy_count, 60)
+                original = entries()
+                assert len(original) == 2 + healthy_count
+                held = {path: path.read_bytes() for path, ticket in original.items() if ticket['status'] == 'held'}
+                panes.extend(ticket['paneId'] for ticket in original.values())
+                old_readers = [ticket for ticket in original.values() if ticket['status'] != 'held']
+                old = old_readers[0]
+                until('healthy old slot result reaches original requester', lambda:
+                      delivered('Fixture old reader completed.', old['parent']['sessionFile']))
+                assert all(not (state_dir/f"spawn-receipt-{original[path]['id']}.json").exists() for path in held)
+                old_ids = {ticket['workerId'] for ticket in old_readers}
+                if model.reader_departure:
+                    until('old results durably delivered', lambda: old_ids <= {notice['workerId']
+                          for notice in json.loads(state_path.read_text())['notices'].values() if notice['status'] == 'sent'})
+                    cli('pane', 'close', planner)
+                    panes.remove(planner)
+                    until('finished readers retained as explicit available capacity', lambda: old_ids <= {id for id, binding in
+                          json.loads(state_path.read_text())['workers'].items() if binding.get('readerAvailable') and not binding['paused']})
+                if model.reader_restart or model.reader_restart_baseline:
+                    token = json.loads(state_path.read_text())['ownerToken']
+                    cli('agent', 'send-keys', supervisor, 'ctrl+d')
+                    until('original supervisor gracefully released', lambda: not (state_dir/'supervisor.lock').exists())
+                    until('original supervisor pane shell available', lambda: shell_alone(supervisor))
+                    cli('agent', 'start', 'fixture-restarted-supervisor', '--kind', 'pi', '--pane', supervisor)
+                    management_action(supervisor, 'Start supervisor here')
+                    until('replacement supervisor confirmation', lambda: 'Start continuation supervisor?' in visible(supervisor))
+                    cli('agent', 'send-keys', supervisor, 'enter')
+                    if model.reader_restart_baseline:
+                        until('replacement supervisor paused previously available readers', lambda: (saved :=
+                              json.loads(state_path.read_text()))['ownerToken'] != token and
+                              all(saved['workers'][id]['paused'] for id in old_ids), 40)
+                        assert entries() == original and all(path.read_bytes() == before for path, before in held.items())
+                        print('Native restart baseline: after graceful supervisor replacement, finished readers became unavailable.', flush=True)
+                        return
+                    until('replacement supervisor verifies only already available readers', lambda: (saved :=
+                          json.loads(state_path.read_text()))['ownerToken'] != token and all(not saved['workers'][id]['paused'] and
+                          saved['workers'][id].get('readerAvailable', {}).get('ownerToken') == saved['ownerToken'] for id in old_ids), 40)
+                    assert entries() == original and all(path.read_bytes() == before for path, before in held.items())
+                workspace = planner.split(':')[0]
+                cli('tab', 'create', '--workspace', workspace, '--label', 'Fresh requester', '--cwd', str(work))
+                fresh, = [pane['pane_id'] for pane in cli('pane', 'list', '--workspace', workspace)['panes']
+                          if pane['pane_id'] not in panes]
+                panes.append(fresh)
+                until('fresh requester shell available', lambda: shell_alone(fresh))
+                cli('agent', 'start', 'fixture-fresh-requester', '--kind', 'pi', '--pane', fresh)
+                cli('pane', 'send-text', fresh, 'Use an eligible reader from this fresh pane. Do not create a pane.')
+                cli('pane', 'send-keys', fresh, 'enter')
+                if model.reader_handoff:
+                    pane_ids = lambda: {pane['pane_id'] for pane in cli('pane', 'list', '--workspace', workspace)['panes']}
+                    before_panes = pane_ids()
+                    old_grant = state_dir/f"delegation-{old['grantId']}.json"
+                    old_grant_before = old_grant.read_bytes()
+                    title = 'Run this read-only queue in 2 readers?' if model.reader_multi_departure else 'Reuse your existing read-only reader?'
+                    confirm = until('fresh requester sees a handoff, not a launch', lambda: text if
+                                    title in (text := ' '.join(visible(fresh).split())) else None)
+                    assert f'{healthy_count} existing; 0 new.' in confirm and 'future results here.' in confirm
+                    cli('pane', 'send-keys', fresh, 'enter')
+                    fresh_session = cli('agent', 'get', fresh)['agent']['agent_session']['value']
+                    until('fresh result reaches the fresh requester', lambda: delivered('Fixture fresh reader completed.', fresh_session))
+                    if model.reader_multi_departure:
+                        until('fresh sibling result reaches the fresh requester', lambda: delivered('Fixture fresh sibling completed.', fresh_session))
+                    assert entries() == original and pane_ids() == before_panes
+                    assert old_grant.read_bytes() == old_grant_before
+                    assert any('Fixture fresh reader completed.' in Path(ticket['child']['sessionFile']).read_text() for ticket in old_readers)
+                    assert not delivered('Fixture fresh reader completed.', old['parent']['sessionFile'])
+                    workers = json.loads(state_path.read_text())['workers']
+                    assert set(workers) == old_ids and all(worker['recipient']['sessionFile'] == fresh_session and
+                              not worker.get('readerAvailable') and not worker['paused'] for worker in workers.values())
+                    assert all(path.read_bytes() == before for path, before in held.items())
+                    context = ' after graceful supervisor replacement' if model.reader_restart else (
+                              ' after the old requester closed' if model.reader_departure else '')
+                    print(f'Native reader handoff{context}: {healthy_count} original reader(s), new requester, zero new panes, two held attempts unchanged.', flush=True)
+                    return
+                until('reuse-only request has a precise no-reader result', lambda:
+                      'No eligible existing fixture/reader reader is attached to this session. No pane started.' in
+                      ' '.join(visible(fresh).split()))
+                until('reuse-only request finished', lambda: cli('agent', 'get', fresh)['agent']['agent_status'] in ('idle', 'done'))
+                assert entries() == original
+                cli('pane', 'send-text', fresh, 'Use an eligible reader from this fresh pane. Create one if necessary and leave held readers untouched.')
+                cli('pane', 'send-keys', fresh, 'enter')
+                confirmation = until('fresh requester confirmation', lambda: text if
+                                     'Start this read-only reader?' in (text := ' '.join(visible(fresh).split())) else None)
+                assert '0 existing; 1 new.' in confirmation
+                cli('pane', 'send-keys', fresh, 'enter')
+                new = until('one fresh reader starts', lambda: next((ticket for path, ticket in entries().items()
+                            if path not in original and ticket['status'] == 'dispatched'), None), 40)
+                panes.append(new['paneId'])
+                until('fresh result reaches the fresh requester', lambda:
+                      delivered('Fixture fresh reader completed.', new['parent']['sessionFile']))
+                assert old['parent']['sessionFile'] != new['parent']['sessionFile']
+                assert len(entries()) == 4 and len(json.loads(state_path.read_text())['workers']) == 2
+                assert all(path.read_bytes() == before for path, before in held.items())
+                assert all(not (state_dir/f"spawn-receipt-{original[path]['id']}.json").exists() for path in held)
+                assert not delivered('Fixture fresh reader completed.', old['parent']['sessionFile'])
+                print('Native fresh requester: healthy old reader remains attached; two real held attempts unchanged; one authorized new reader completed.', flush=True)
+                return
+            if model.ordinary_delegate and baseline:
+                agent = cli('agent', 'get', planner)['agent']
+                journal = Path(agent['agent_session']['value'])
+                model.allow_response.set()
+                request = 'Start a fixture reader on fixture/reader under supervision.'
+                def refusals():
+                    if not journal.exists():
+                        return 0
+                    return sum('No scoped delegation grant' in line for line in journal.read_text().splitlines())
+                cli('pane', 'send-text', planner, request)
+                cli('pane', 'send-keys', planner, 'enter')
+                until('first delegation refusal', lambda: refusals() == 1)
+                until('requester finished first attempt',
+                      lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                cli('agent', 'prompt', planner, request)
+                until('second delegation refusal', lambda: refusals() == 2)
+                inputs = [json.loads(line) for line in (home/'fixture-input-source.jsonl').read_text().splitlines()]
+                assert len(inputs) == 2 and inputs[0] == inputs[1] and inputs[0]['source'] == 'interactive', inputs
+                assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
+                assert not json.loads(state_path.read_text())['workers']
+                print('Native ordinary delegation baseline: no launches; Herdr prompt and terminal submission produced identical interactive Pi input.', flush=True)
+                return
+            if model.ordinary_delegate:
+                request = 'Start a fixture reader on fixture/reader under supervision.'
+                if model.reader_refill:
+                    request += ' Then reuse it to read the next synthetic record.'
+                prompt = 'Run this read-only queue in one reader?' if model.reader_refill else 'Start this read-only reader?'
+                model.allow_response.set()
+                for accept in (False, True):
+                    cli('pane', 'send-text', planner, request)
+                    cli('pane', 'send-keys', planner, 'enter')
+                    confirm = until('inline read-only confirmation', lambda: text if
+                                    prompt in (text := visible(planner)) else None)
+                    assert request in ' '.join(confirm.split()) and 'fixture/reader' in confirm
+                    assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
+                    cli('pane', 'send-keys', planner, 'enter' if accept else 'escape')
+                    if not accept:
+                        until('cancelled request settles', lambda: 'No reader started.' in ' '.join(visible(planner).split()))
+                        until('requester idle after cancellation',
+                              lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                def dispatched_reader():
+                    for ticket in state_dir.glob('spawn-????????-????-????-????-????????????.json'):
+                        value = json.loads(ticket.read_text())
+                        if value['status'] == 'dispatched':
+                            return value
+                reader = until('one inline-confirmed reader dispatched', dispatched_reader, 40)
+                panes.append(reader['paneId'])
+                journal = Path(reader['child']['sessionFile'])
+                until('reader used the exact requested model', lambda: 'Fixture reader ran on reader.' in journal.read_text())
+                assert reader['model'] == 'fixture/reader' and len(list(state_dir.glob('delegation-*.json'))) == 1
+                binding, = json.loads(state_path.read_text())['workers'].values()
+                requester = Path(reader['parent']['sessionFile'])
+                assert binding['recipient']['role'] == 'reader-inbox' and binding['recipient']['sessionFile'] == str(requester)
+                def sent_result():
+                    return next((notice for notice in json.loads(state_path.read_text())['notices'].values()
+                                 if notice['workerId'] == reader['workerId'] and notice['status'] == 'sent'), None)
+                notice = until('result verified in the requesting session', sent_result, 40)
+                if model.reader_refill:
+                    until('second task completed in the original reader', lambda: 'Fixture second read completed.' in journal.read_text())
+                    def delivered_reports():
+                        return [entry for line in requester.read_text().splitlines() if
+                                (entry := json.loads(line)).get('customType') == 'pi-continuation-report-mail']
+                    reports = until('both results in the original requester', lambda: reports if
+                                    len(reports := delivered_reports()) == 2 else None)
+                    assert 'Fixture reader ran on reader.' in reports[0]['content']
+                    assert 'Fixture second read completed.' in reports[1]['content']
+                    assert journal.read_text().count('Next read-only task from your approved reader queue') == 1
+                    assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == 1
+                    assert len(json.loads(state_path.read_text())['workers']) == 1
+                    print('Native reader refill: one confirmation, two results, one exact reader and requester session.', flush=True)
+                    until('requester finished processing the first queue',
+                          lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                    request = 'Reuse my fixture reader from the completed queue.'
+                    title = 'Reuse your existing read-only reader?'
+                    if model.reader_multi:
+                        request += ' Add one reader on the same model and refill the first free slot once.'
+                        title = 'Run this read-only queue in 2 readers?'
+                    else:
+                        request += ' Do not create a pane.'
+                    cli('pane', 'send-text', planner, request)
+                    cli('pane', 'send-keys', planner, 'enter')
+                    confirmation = until('confirm reuse of the existing reader', lambda: text if
+                                         title in (text := visible(planner)) else None)
+                    expected_slots = '1 existing; 1 new.' if model.reader_multi else '1 existing; 0 new.'
+                    assert expected_slots in ' '.join(confirmation.split())
+                    cli('pane', 'send-keys', planner, 'enter')
+                    until('new scope delivered to the same reader', lambda: 'Fixture reused reader completed.' in journal.read_text())
+                    expected = 5 if model.reader_multi else 3
+                    if model.reader_multi:
+                        partial = until('first free reader refills while sibling stays busy', lambda: reports if
+                                        len(reports := delivered_reports()) == 4 else None)
+                        assert 'Fixture shared refill completed.' in partial[-1]['content']
+                        assert not any('Fixture extra slot completed.' in report['content'] for report in partial)
+                        model.release_reader[0].set()
+                    reports = until('all new results delivered to the original requester', lambda: reports if
+                                    len(reports := delivered_reports()) == expected else None)
+                    assert any('Fixture reused reader completed.' in report['content'] for report in reports[2:])
+                    reader_count = 2 if model.reader_multi else 1
+                    assert len(list(state_dir.glob('spawn-????????-????-????-????-????????????.json'))) == reader_count
+                    assert len(json.loads(state_path.read_text())['workers']) == reader_count
+                    if model.reader_multi:
+                        assert sum('Fixture shared refill completed.' in report['content'] for report in reports[2:]) == 1
+                        print('Native multi-reader queue: one reused pane, one new pane, and one shared refill.', flush=True)
+                    else:
+                        print('Native reader reuse: a new confirmed request used the existing exact reader and did not open a pane.', flush=True)
+                    return
+                entries = [json.loads(line) for line in requester.read_text().splitlines()]
+                reports = [entry for entry in entries if entry.get('customType') == 'pi-continuation-report-mail']
+                report, = reports
+                assert report['details']['noticeId'] == notice['id'] and 'Fixture reader ran on reader.' in report['content']
+                print('Native ordinary delegation: cancellation had no effect; one requested-model reader returned one result to the original session.', flush=True)
                 return
             if manual_delegation or model.enrollment_reply in ('restart-unenrolled', 'restart-committed'):
                 recovering = not manual_delegation
@@ -1696,6 +2002,15 @@ if __name__ == '__main__':
     parser.add_argument('--enrollment-reply', choices=['lost', 'unstarted', 'restart', 'restart-unenrolled', 'restart-committed'], help='inject a delegated writer enrollment fault')
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
+    parser.add_argument('--ordinary-delegate', action='store_true', help='exercise read-only delegation from chat without setup')
+    parser.add_argument('--reader-refill', action='store_true', help='send two tasks to one reader in the same confirmed queue')
+    parser.add_argument('--reader-multi', action='store_true', help='reuse one reader, add one slot, and refill whichever finishes first')
+    parser.add_argument('--reader-fresh-held', action='store_true', help='exercise a fresh requester with a prior queue and two retained held starts')
+    parser.add_argument('--reader-handoff', action='store_true', help='move a finished reader to a fresh requester without opening a pane')
+    parser.add_argument('--reader-departure', action='store_true', help='reuse a finished reader after its original requester closes')
+    parser.add_argument('--reader-multi-departure', action='store_true', help='reuse both readers of a finished queue after its requester closes')
+    parser.add_argument('--reader-restart-baseline', action='store_true', help='reproduce loss of finished readers on graceful supervisor replacement')
+    parser.add_argument('--reader-restart', action='store_true', help='reuse available readers after graceful supervisor replacement')
     parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
     parser.add_argument('--reader-wait', action='store_true', help='wake an exact coordinator when its existing unsupervised readers settle')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
@@ -1748,7 +2063,16 @@ if __name__ == '__main__':
             args.owner_decision = True
         model.file_prerequisite = args.file_prerequisite
         model.file_retry_sent = False
-        model.delegate_model = args.delegate_model
+        model.reader_multi = args.reader_multi
+        model.reader_restart_baseline = args.reader_restart_baseline
+        model.reader_restart = args.reader_restart
+        model.reader_multi_departure = args.reader_multi_departure or model.reader_restart_baseline or model.reader_restart
+        model.reader_departure = args.reader_departure or model.reader_multi_departure
+        model.reader_handoff = args.reader_handoff or model.reader_departure
+        model.reader_fresh_held = args.reader_fresh_held or model.reader_handoff
+        model.reader_refill = args.reader_refill or args.reader_multi
+        model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held
+        model.delegate_model = args.delegate_model or model.ordinary_delegate
         model.reload_worker_join = args.reload_worker_join
         model.reader_wait = args.reader_wait
         model.reader_wait_baseline = args.baseline

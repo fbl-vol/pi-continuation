@@ -71,6 +71,49 @@ async function setup() {
       await rm(root, { recursive: true, force: true }); } };
 }
 
+for (const condition of ['eligible', 'wrong model', 'paused', 'draft report', 'different inbox', 'different task', 'held launch']) {
+  test(`queued read-only work reuses the exact reader only when eligible (${condition})`, async () => {
+    const s = await setup();
+    try {
+      const model = 'fixture/luna';
+      const task = 'Read the next synthetic record.';
+      const grantId = randomUUID();
+      const delegationId = randomUUID();
+      const inbox = { role: 'reader-inbox', id: randomUUID(), sessionId: randomUUID(),
+        sessionFile: join(s.root, 'requester.jsonl') };
+      const binding = s.state.workers[s.worker.workerId];
+      Object.assign(binding, { workerId: s.worker.workerId, recipient: inbox, delegationId });
+      s.worker.delegationId = delegationId;
+      s.ctx.model = { provider: 'fixture', id: condition === 'wrong model' ? 'sol' : 'luna' };
+      binding.paused = condition === 'paused';
+      const notice = { id: randomUUID(), workerId: s.worker.workerId, stop: s.action.stop, kind: 'completion',
+        status: condition === 'draft report' ? 'pending' : 'sent', recipient: inbox, route: 'w1', text: 'Result',
+        reportHash: 'a'.repeat(64) };
+      s.state.notices = { [notice.id]: notice };
+      await s.persist('supervisor.json', s.state);
+      await s.persist(`spawn-${delegationId}.json`, { workerId: s.worker.workerId, role: 'read-only', grantId,
+        status: condition === 'held launch' ? 'held' : 'dispatched', child: s.worker });
+      await s.persist(`delegation-${grantId}.json`, { id: grantId, role: 'read-only', ownerToken: s.action.ownerToken,
+        revoked: false, readerInboxId: condition === 'different inbox' ? randomUUID() : inbox.id, parent: inbox,
+        readerQueue: { model, tasks: [{ id: s.action.id, text: task }] } });
+      await s.persist(`intent-${s.action.id}.json`, { ...s.action, type: 'reader-refill', status: 'sending', grantId,
+        task: condition === 'different task' ? 'Read an unconfirmed record.' : task, model });
+      const result = await accept(s.root, s.worker, s.action, s.ctx, s.pi, s.version);
+      assert.equal(result.accepted, condition === 'eligible');
+      const receipt = join(s.root, `receipt-${s.action.id}.json`);
+      if (condition === 'eligible') {
+        assert.equal((await readJson(receipt)).status, 'sent');
+        assert.equal((await accept(s.root, s.worker, s.action, s.ctx, s.pi, s.version)).accepted, false);
+        assert.equal(s.sent.length, 1);
+        assert.ok(s.sent[0][0].content.endsWith(task));
+      } else {
+        assert.deepEqual(s.sent, []);
+        await assert.rejects(readJson(receipt), { code: 'ENOENT' });
+      }
+    } finally { await s.close(); }
+  });
+}
+
 test('an unsupported persisted protocol is refused before receipt claim or injection', async () => {
   const s = await setup();
   try {

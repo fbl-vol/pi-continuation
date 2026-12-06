@@ -19,6 +19,7 @@ import { abandonLaunchApproval, abandonLaunchAssignment, activateReplacementEnro
   supervisorStartPath, transferRetainedWriterClaim, withSupervisorStartupFence } from './delegation.mjs';
 import { attentionContent } from './attention.mjs';
 import { readPrerequisite } from './prerequisites.mjs';
+import { refillReader, findReusableReader, readerAvailableAfterDeparture, rememberReaderQueueCompletion } from './reader-queue.mjs';
 import { applyManagementControl, managementMessage } from './management.mjs';
 import { createAnnotations } from './annotations.mjs';
 import { displayName } from './status.mjs';
@@ -173,8 +174,26 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       let reason;
       if (!sameOccupant(agent, binding)) reason = 'Worker identity unavailable';
       else if (binding.recipient && !sameOccupant(lastSnapshot.agents.find(a =>
-        a.pane_id === binding.recipient.paneId), binding.recipient)) reason = 'Assignment owner unavailable';
-      else {
+        a.pane_id === binding.recipient.paneId), binding.recipient)) {
+        if (binding.readerAvailable && (state.paused || state.routes[binding.route]?.paused)) continue;
+        let available;
+        try {
+          available = await readerAvailableAfterDeparture(root, state, binding, lastSnapshot);
+          if (available && binding.readerAvailable?.ownerToken !== state.ownerToken) {
+            available = await rememberReaderQueueCompletion(root, state, binding, lastSnapshot, true);
+            if (available) {
+              binding.readerAvailable = { ownerToken: state.ownerToken };
+              changed = true;
+            }
+          }
+        } catch (error) {
+          available = false;
+          report('verify released reader', error, diagnosticContext);
+        }
+        if (available) continue;
+        reason = 'Assignment owner unavailable';
+      } else {
+        if (binding.readerAvailable) { delete binding.readerAvailable; changed = true; }
         try {
           await checkpointPath(id);
           if (binding.delegationId) {
@@ -206,6 +225,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         }
       }
       if (!reason || binding.paused) continue;
+      delete binding.readerAvailable;
       pauseWorker(state, id);
       binding.reason = reason;
       changed = true;
@@ -311,7 +331,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
       if (!route || !recipient ||
           (notice.recipient && state.workers[notice.workerId]?.recipient?.id !== recipient.id)) continue;
       const owner = noticeOwner(notice);
-      const reportMail = isReportNotice(notice.kind) && owner && !owner[1].stopped;
+      const reportMail = isReportNotice(notice.kind) &&
+        ((owner && !owner[1].stopped) || notice.recipient?.role === 'reader-inbox');
       if (notice.kind === 'handoff' && !reportMail) continue;
       if (!reportMail && (state.paused || route.paused ||
           (owner && ['user', 'released'].includes(state.ownerWaits[owner[0]]?.kind)))) continue;
@@ -381,6 +402,12 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
         notice.failure = report.last;
       }
       await commit();
+    }
+    const token = state.ownerToken;
+    const allowed = () => active() && subscriptionLive && !promptActive && state.ownerToken === token;
+    for (const worker of Object.values(state.workers)) {
+      try { await refillReader(root, state, worker, lastSnapshot, allowed, sendWorkerAction); }
+      catch (error) { report('refill reader', error, diagnosticContext); }
     }
   };
   const advanceQueuedAssignments = async ctx => {
@@ -1054,6 +1081,35 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     }
   });
 
+  const acceptReaderAssignment = (request, ctx) => queue(async () => {
+    if (!active() || !subscriptionLive || state.paused || promptActive || request.ownerToken !== state.ownerToken ||
+        !uuid(request.grantId) || !uuid(request.workerId)) return { accepted: false };
+    const grant = await readJson(join(root, `delegation-${request.grantId}.json`));
+    const binding = state.workers[request.workerId];
+    const expected = grant.readerReuse?.find(reader => reader.workerId === request.workerId);
+    if (!binding || !expected || grant.id !== request.grantId || grant.revoked || grant.role !== 'read-only' ||
+        grant.ownerToken !== state.ownerToken || !grant.readerQueue?.initial?.[binding.workerId] ||
+        !uuid(grant.readerInboxId)) return { accepted: false };
+    const live = await snapshot(socketPath);
+    const recipient = await coordinatorCandidate(root, grant.readerInboxId, state, live, paneId);
+    if (recipient.role !== 'reader-inbox' || !sameOccupant(live.agents.find(agent => agent.pane_id === recipient.paneId), grant.parent) ||
+        recipient.sessionId !== grant.parent.sessionId || recipient.sessionFile !== grant.parent.sessionFile ||
+        state.routes[recipient.workspaceId]?.paused) return { accepted: false };
+    const excluded = Object.keys(state.workers).filter(id => id !== binding.workerId);
+    const candidate = await findReusableReader(root, state, live, grant.parent, grant.readerQueue.model, excluded, true);
+    if (!isDeepStrictEqual(candidate, expected)) return { accepted: false };
+    const check = await sendWorkerAction(root, { type: 'reader-check', id: grant.id, workerId: binding.workerId,
+      ownerToken: state.ownerToken, stop: expected.stop, model: grant.readerQueue.model }, binding.workerId);
+    if (!check.accepted || !await rememberReaderQueueCompletion(root, state, binding, live) ||
+        !active() || !subscriptionLive || promptActive) return { accepted: false };
+    binding.readerAssignment = { grantId: grant.id, stop: expected.stop, previousRecipientId: binding.recipient.id };
+    binding.recipient = recipient;
+    delete binding.readerAvailable;
+    await commit();
+    await subscribe(ctx);
+    return { accepted: true };
+  });
+
   const acceptLaunchActivate = (request, ctx) => queue(async () => {
     if (!active() || !subscriptionLive || request.ownerToken !== state.ownerToken)
       return { accepted: false, message: 'Supervisor ownership unavailable' };
@@ -1253,7 +1309,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           { recover: !bootstrap });
         try {
           closeOwner = await startOwnerServer(root, token, request => request?.type === 'management-control' ?
-            acceptManagement(request, ctx) : request?.type === 'launch-activate' ?
+            acceptManagement(request, ctx) : request?.type === 'reader-assign' ?
+              acceptReaderAssignment(request, ctx) : request?.type === 'launch-activate' ?
               acceptLaunchActivate(request, ctx) : request?.type === 'owner-wait' ?
               acceptOwnerWait(request) : request?.type === 'assignment-enqueue' ? acceptAssignmentEnqueue(request, ctx) :
               request?.type === 'assignment-outcome' ? acceptAssignmentOutcome(request, ctx) :

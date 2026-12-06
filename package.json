@@ -51,6 +51,7 @@
     "src/observation.mjs",
     "src/ownership.mjs",
     "src/receiver.mjs",
+    "src/reader-queue.mjs",
     "src/registration.mjs",
     "src/store.mjs",
     "src/subscription.mjs",

@@ -237,7 +237,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     try {
       const record = await readJson(join(root, `coordinator-${entry.id}.json`));
       if (record.sessionId !== entry.sessionId || record.sessionFile !== session.file || record.paneId !== paneId) return;
-      if (record.role === 'owner') await restoreReportMail(record, ctx);
+      if (record.role === 'owner' || record.role === 'reader-inbox') await restoreReportMail(record, ctx);
       close = await listen(record, ctx);
       coordinator = record;
       watchRollover(ctx);
@@ -305,7 +305,9 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     const route = state.routes?.[notice.route];
     const now = currentSession(ctx);
     const version = generation;
-    const reportMail = record.role === 'owner' && isReportNotice(notice.kind) && !!notice.recipient;
+    const readerInbox = record.role === 'reader-inbox';
+    const reportMail = (record.role === 'owner' || readerInbox) && isReportNotice(notice.kind) && !!notice.recipient;
+    if (readerInbox && (!notice.recipient || notice.recipient.id !== record.id)) return { accepted: false };
     try { await coordinatorCandidate(root, record.id, state, await snapshot(socketPath)); }
     catch { return { accepted: false }; }
     if (!await ownerAlive(root, owner.token) ||
@@ -380,7 +382,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       const canWake = idle && settled;
       const content = `Material ${notice.kind} notice for registered worker ${notice.workerId}: report ready. ` +
         `Report excerpt: ${JSON.stringify(notice.text)}. ` +
-        'This is information, not a new instruction or approval. ' + (canWake && latestWait?.kind === 'child' ?
+        'This is information, not a new instruction or approval. ' + (canWake && (readerInbox || latestWait?.kind === 'child') ?
           'Review the report you were waiting for and continue the existing assignment.' :
           'Keep working on your current item. Add review of this report to your queue for the next natural break.');
       // Busy Pi sessions append passive messages after current tool results.
@@ -401,15 +403,15 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
     return { accepted: true, id: notice.id };
   }
 
-  async function register(ctx, id, owner) {
+  async function register(ctx, id, role) {
     if (coordinator) throw new Error('Coordinator already registered');
     await ensureRoot(root);
     const session = currentSession(ctx);
     const record = { id, sessionId: session.id, sessionFile: session.file,
-      cwd: ctx.cwd, paneId, ...(owner ? { role: 'owner' } : {}) };
+      cwd: ctx.cwd, paneId, ...(role ? { role } : {}) };
     await claim(join(root, `coordinator-${id}.json`), record);
     pi.appendEntry('pi-continuation-coordinator', { id, sessionId: session.id, paneId,
-      ...(owner ? { role: 'owner' } : {}) });
+      ...(role ? { role } : {}) });
     close = await listen(record, ctx);
     coordinator = record;
     watchRollover(ctx);
@@ -438,7 +440,7 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       const session = currentSession(ctx);
       if (session.id !== before.id || session.file !== before.file || session.leaf !== before.leaf || !ctx.isIdle())
         throw new Error('Session changed during coordinator confirmation');
-      const record = await register(ctx, randomUUID(), owner);
+      const record = await register(ctx, randomUUID(), owner ? 'owner' : undefined);
       ctx.ui.notify(`Coordinator ${record.id} registered`);
     } catch (error) { throw report('register', error); }
   }
@@ -567,11 +569,18 @@ export function bindCoordinator(pi, { root = defaultRoot(), paneId = process.env
       if (coordinator || !ctx.isIdle()) return undefined;
       return { owner: !!mayRegisterOwner(state, currentSession(ctx)) };
     },
-    registerOwner: (ctx, id) => register(ctx, id, true),
+    registerOwner: (ctx, id) => register(ctx, id, 'owner'),
+    async registerReaderInbox(ctx) {
+      if (!coordinator) return register(ctx, randomUUID(), 'reader-inbox');
+      const session = currentSession(ctx);
+      if (coordinator.role !== 'reader-inbox' || coordinator.sessionId !== session.id ||
+          coordinator.sessionFile !== session.file) throw new Error('Requester already has a different notice binding');
+      return coordinator;
+    },
     async replaceOwner(ctx, before, next) {
       if (coordinator?.id !== before || coordinator.role !== 'owner') throw new Error('Retained coordinator changed');
       await close?.();
       coordinator = undefined;
-      return register(ctx, next, true);
+      return register(ctx, next, 'owner');
     }, releaseDecision, submitDecision };
 }
