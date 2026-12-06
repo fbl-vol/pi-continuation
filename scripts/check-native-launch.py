@@ -43,6 +43,7 @@ class Model(BaseHTTPRequestHandler):
         writer = WRITER_TASK in json.dumps(messages[-1])
         last = messages[-1]
         tool = None
+        batch = []
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
@@ -82,7 +83,8 @@ class Model(BaseHTTPRequestHandler):
                         report.get('finalReply')):
                     tool = ('continuation_disposition', dict(workerId=report['id'], stop=report['stop'],
                                  action='acknowledge', evidence=report['finalReply'], reportHash=report['reportHash']))
-                    break
+                    batch.append(tool)
+                    continue
                 if report.get('finalReply') in ('Fixture reader ran on reader.', 'Fixture second read completed.',
                                                 'Fixture reused reader completed.', 'Fixture extra slot completed.',
                                                 'Fixture shared refill completed.', 'Fixture old reader completed.',
@@ -90,7 +92,11 @@ class Model(BaseHTTPRequestHandler):
                                                 'Fixture fresh sibling completed.') and report.get('coordinatorBound'):
                     tool = ('continuation_disposition', dict(workerId=report['id'], stop=report['stop'],
                                  action='notify', kind='completion', evidence=report['finalReply'], reportHash=report['reportHash']))
-                    break
+                    if not self.server.supervised_reader_queue:
+                        break
+                    # The older host can present both the requester and several
+                    # readers in one attention. Settle the whole fixture batch.
+                    batch.append(tool)
         elif self.server.reader_fresh_held and last['role'] == 'user' and 'Run the old healthy slot.' in last_json:
             answer = 'Fixture old reader completed.'
         elif self.server.reader_fresh_held and last['role'] == 'user' and 'Prepare the older read-only queue fixture.' in last_json:
@@ -262,13 +268,17 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        if tool:
-            name, arguments = tool
-            call_id = {'denied-writer': 'fixture-denied-writer', 'preflight-writer': 'fixture-preflight-writer'}.get(
-                arguments.get('key'), f'fixture-{name}')
-            call = dict(index=0, id=call_id, type='function',
-                        function=dict(name=name, arguments=json.dumps(arguments)))
-            response = [({'role': 'assistant', 'tool_calls': [call]}, None), ({}, 'tool_calls')]
+        calls = batch or ([tool] if tool else [])
+        if calls:
+            tool_calls = []
+            for i, (name, arguments) in enumerate(calls):
+                call_id = {'denied-writer': 'fixture-denied-writer', 'preflight-writer': 'fixture-preflight-writer'}.get(
+                    arguments.get('key'), f'fixture-{name}')
+                if len(calls) > 1:
+                    call_id += f'-{i}'
+                tool_calls.append(dict(index=i, id=call_id, type='function',
+                                       function=dict(name=name, arguments=json.dumps(arguments))))
+            response = [({'role': 'assistant', 'tool_calls': tool_calls}, None), ({}, 'tool_calls')]
         else:
             response = [({'role': 'assistant'}, None), ({'content': answer}, None), ({}, 'stop')]
         for delta, stop in response:
