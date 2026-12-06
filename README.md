@@ -1,6 +1,6 @@
 # pi-continuation
 
-An experimental **ordinary Pi extension** for explicitly registered Herdr-managed Pi TUI sessions. Load it through normal Pi package/extension startup; no SDK launcher, first-command-line-option rule or Pi fork is required. Installation alone registers and activates nothing.
+An experimental **ordinary Pi extension** for Herdr-managed Pi TUI sessions. It supervises explicitly enrolled workers and runs bounded read-only queues from ordinary chat. Load it through normal Pi startup; no SDK launcher, first-command-line-option rule or Pi fork is required. Installation alone registers and activates nothing.
 
 **This version: `v0.7.24`, for controlled trials—not general replacement readiness.** Check [GitHub releases](https://github.com/fbl-vol/pi-continuation/releases) for published versions; npm publication remains disabled (`private: true`). The coordinating-owner workflow was exercised in isolated tests and scripted Linux Pi/Herdr rehearsals. Representative real-agent and installed-release acceptance are not established. The known same-decision reassessment limitation remains. Native Windows and macOS runtime support is not verified; macOS validation is deferred. Existing-worker migration is not included. [The bounded parity scenarios](docs/extension-parity.md) define the outcome; [the contract](docs/contract.md) and [validation](docs/validation.md) describe protections and limits.
 
@@ -131,9 +131,25 @@ the identical checkpoint. The supervisor lifts only its matching automatic
 checkpoint-unavailable pause; explicit pauses and other holds remain.
 v0.5.0 requires confirmed manual recovery for this case.
 
+## Run a read-only reader queue (since v0.7.24)
+
+With a Continuation supervisor already running, ask for the work in ordinary
+chat in the Pi pane where you want the results. For example: “Review these four
+records with two Luna readers. Reuse eligible readers, start only missing slots,
+and refill as results arrive.” Pi shows the exact tasks, model, and existing/new
+reader counts in one confirmation in that pane. Confirm once; there is no
+coordinator registration, grant menu, scope re-entry, or manual result relay.
+
+If you say not to open any panes, the queue only uses eligible existing readers.
+Reuse is limited to previously enrolled readers with verified completed work;
+unknown, held, or uncertain sessions are not taken over. See the
+[queue contract](docs/extension-parity.md#ordinary-chat-read-only-queue) for details.
+
 ## Supervised delegation (since v0.3.0)
 
-For advanced explicit delegation outside `/start-implementation`, with an already installed ordinary extension and an **already-running intended supervisor**, the planning session need not enroll in continuation:
+This is the optional advanced path for manually granting delegation authority,
+not setup for the ordinary-chat reader queue. With the ordinary extension loaded
+and the intended supervisor already running, the planning session need not enroll:
 
 1. In the planning session, open `/continuation` → **Authorize scoped delegation**.
    Choose `writer` or `read-only`, enter the agreed assignment scope, and confirm.
