@@ -258,6 +258,8 @@ class Model(BaseHTTPRequestHandler):
             gate = self.server.release_reader[reader]
         if self.server.reader_multi and answer == 'Fixture extra slot completed.':
             gate = self.server.release_reader[0]
+        if self.server.slow_reader_enrollment and request['model'] == 'reader':
+            gate = self.server.release_reader[0]
         if not gate.wait(55):
             self.send_error(504)
             return
@@ -1061,6 +1063,18 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                     assert set(json.loads(state_path.read_text())['workers']) == {parent['workerId']}
                     print('Native v0.7.25 baseline: three delegated IPC timeouts, three held panes, no result or dispatch.', flush=True)
                     return
+                if model.slow_reader_enrollment:
+                    def dispatched_children():
+                        tickets = launch_tickets()
+                        assert not any(t['status'] == 'held' for t in tickets), [(t['key'], t.get('failure')) for t in tickets]
+                        return tickets if len(tickets) == 3 and all(t['status'] == 'dispatched' for t in tickets) else None
+                    tickets = until('the three delayed joins dispatched without replay', dispatched_children, 65)
+                    frames = [json.loads(line) for line in (root/'worker-join-frames').read_text().splitlines()]
+                    assert len(frames) == 3 and {frame['nonce'] for frame in frames} == {t['id'] for t in tickets}
+                    print('Native delayed delegated enrollment: all three original children joined once and dispatched.', flush=True)
+                    # Observe enrollment independently of other children finishing
+                    # while the original requester is still launching the queue.
+                    model.release_reader[0].set()
                 def results(count=4):
                     saved = json.loads(state_path.read_text())
                     sent = [n for n in saved['notices'].values() if n['status'] == 'sent' and n['kind'] == 'completion' and
@@ -1079,10 +1093,6 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert all(n['recipient']['role'] == 'reader-inbox' for n in notices)
                 tickets = launch_tickets()
                 assert len(tickets) == 3 and all(t['model'] == 'fixture/reader' and t['status'] == 'dispatched' for t in tickets)
-                if model.slow_reader_enrollment:
-                    frames = [json.loads(line) for line in (root/'worker-join-frames').read_text().splitlines()]
-                    assert len(frames) == 3 and {frame['nonce'] for frame in frames} == {t['id'] for t in tickets}
-                    print('Native delayed delegated enrollment: all three original children joined once and dispatched.', flush=True)
                 journal = [json.loads(line) for line in Path(session).read_text().splitlines()]
                 assert len([item for item in journal if item.get('customType') == 'pi-continuation-coordinator'
                             and item.get('data', {}).get('role') == 'reader-inbox']) == 1
