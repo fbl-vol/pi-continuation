@@ -66,3 +66,25 @@ export function sameOccupant(agent, binding) {
     (agent.foreground_cwd || agent.cwd) === binding.cwd && ref?.source === 'herdr:pi' && ref.agent === 'pi' &&
     ref.kind === binding.sessionKind && ref.value === binding.sessionValue;
 }
+
+// A reader watch observes an already-running native session; it does not
+// register it, send work, or interpret Herdr idleness as a result.
+export function busyReader(agent) {
+  const reader = { paneId: agent?.pane_id, terminalId: agent?.terminal_id,
+    workspaceId: agent?.workspace_id, tabId: agent?.tab_id, cwd: agent?.foreground_cwd || agent?.cwd,
+    sessionKind: 'path', sessionValue: agent?.agent_session?.value, completionSeq: agent?.completion_seq ?? null };
+  if (agent?.agent_status === 'working' && reader.sessionValue && reader.terminalId && reader.tabId && reader.cwd &&
+      sameOccupant(agent, reader))
+    return reader;
+}
+
+export function readerUpdates(readers, agents) {
+  return readers.flatMap(reader => {
+    const agent = agents.find(row => row.pane_id === reader.paneId);
+    const status = !sameOccupant(agent, reader) ? 'session unavailable or replaced' :
+      isSettled(agent) ? 'idle; check for a result' : agent.agent_status === 'blocked' ? 'blocked' :
+      Number.isSafeInteger(agent.completion_seq) && agent.completion_seq > (reader.completionSeq ?? 0) ?
+        'a turn settled; check for a result' : undefined;
+    return status ? [{ paneId: reader.paneId, status }] : [];
+  });
+}

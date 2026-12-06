@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { access, readFile, readdir, rm, mkdir } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { startFixture } from './fixtures/start-flow.mjs';
 import { atomicJson, readJson } from '../src/store.mjs';
 import { ownerServer, sendAction } from '../src/ipc.mjs';
@@ -90,6 +90,68 @@ test('P1/P3 a lost reply after join commit preserves the user typing fence witho
   assert.equal((await f.observation()).holdReason, 'typing');
   assert.ok(f.worker.notifications.some(([message]) => message.startsWith('Worker supervision started;')));
   assert.ok(!f.worker.notifications.some(([message]) => /start worker failed/.test(message)));
+});
+
+for (const scenario of ['settled', 'paused', 'replaced']) test(`P2/P4/P5 the coordinator waits for its existing readers (${scenario})`, async t => {
+  const paused = scenario === 'paused';
+  const f = await startFixture(t);
+  let stream;
+  let subscriptions;
+  f.onRequest((request, socket) => {
+    if (request.method === 'events.subscribe') {
+      stream = socket;
+      subscriptions = request.params.subscriptions;
+    }
+  });
+  await start(f);
+  const id = f.workerId();
+  const report = await f.observation();
+  const decision = { workerId: id, stop: report.stop, evidence: 'Stage one produced the artifact.' };
+  const readers = ['w:p2', 'w:p3'];
+  for (const pane of readers) {
+    f.agents.push({ ...f.agents[0], pane_id: pane, terminal_id: `terminal-${pane}`, agent_status: 'working',
+      agent_session: { source: 'herdr:pi', agent: 'pi', kind: 'path', value: join(f.root, `${pane.at(-1)}.jsonl`) } });
+  }
+  const wait = await f.supervisor.dispose({ ...decision, action: 'wait-for-readers', readers });
+  assert.match(wait.content[0].text, /Waiting for the observed readers/);
+  assert.match((await f.supervisor.dispose({ ...decision, action: 'resume' })).content[0].text, /readers are still working/);
+  assert.equal((await f.state()).workers[id].paused, false);
+  assert.equal((await f.state()).handled[id], undefined);
+  assert.deepEqual(Object.keys((await f.state()).workers), [id], 'readers are not enrolled');
+  assert.deepEqual(f.worker.messages, []);
+
+  await f.supervisor.emit('session_shutdown');
+  await f.supervisorCommand('start');
+  assert.ok(readers.every(pane => subscriptions.some(s => s.type === 'pane.agent_status_changed' && s.pane_id === pane)));
+  f.supervisor.ctx.isIdle = () => true;
+  const wake = Promise.withResolvers();
+  const send = f.supervisor.pi.sendMessage;
+  f.supervisor.pi.sendMessage = (...args) => { send(...args); wake.resolve(args[0]); };
+  const event = () => stream.write(JSON.stringify({ event: { type: 'pane.agent_status_changed', pane_id: readers[0] } }) + '\n');
+  if (paused) await f.supervisorCommand(`pause worker ${id}`);
+  event(); // No additional native work while both exact readers are busy.
+  assert.equal(await Promise.race([wake.promise.then(() => 'woke'), delay(50, 'waiting')]), 'waiting');
+  if (scenario === 'replaced') f.agents[1].agent_session.value = join(f.root, 'replacement.jsonl');
+  else {
+    f.agents[1].agent_status = 'idle';
+    f.agents[1].completion_seq++;
+  }
+  event();
+  if (paused) {
+    assert.equal(await Promise.race([wake.promise.then(() => 'woke'), delay(50, 'waiting')]), 'waiting');
+    assert.equal((await f.state()).workers[id].paused, true, 'reader events do not lift an independent pause');
+    await f.supervisorCommand(`activate worker ${id}`);
+  }
+  const attention = await wake.promise;
+  const reports = JSON.parse(attention.content.split('\n\n').at(-1));
+  assert.deepEqual(reports[0].readerUpdates, [{ paneId: readers[0],
+    status: scenario === 'replaced' ? 'session unavailable or replaced' : 'idle; check for a result' }]);
+  assert.match(attention.content, new RegExp(report.stop));
+  assert.match((await f.supervisor.dispose({ ...decision, action: 'resume' })).content[0].text, /Continuation delivered/);
+  assert.equal(f.worker.messages.length, 1);
+  assert.equal((await f.state()).repair[id].readers, undefined);
+  assert.doesNotMatch((await f.supervisor.dispose({ ...decision, action: 'resume' })).content[0].text, /Continuation delivered/);
+  assert.equal(f.worker.messages.length, 1);
 });
 
 test('P3 a busy Return confirms up front and waits for settlement without confirming again', { timeout: 5000 }, async t => {

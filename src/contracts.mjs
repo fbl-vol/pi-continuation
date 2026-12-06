@@ -207,6 +207,11 @@ export function decodeSupervisor(record) {
   }
   for (const value of Object.values(state.repair)) {
     if (typeof value.stop !== 'string' || !Number.isSafeInteger(value.count) || value.count < 0) invalid();
+    if (value.readers !== undefined && (!Array.isArray(value.readers) || !value.readers.length || value.readers.length > 32 ||
+        value.readers.some(reader => !object(reader) || reader.sessionKind !== 'path' ||
+          (reader.completionSeq !== null && (!Number.isSafeInteger(reader.completionSeq) || reader.completionSeq < 0)) ||
+          ['paneId', 'terminalId', 'workspaceId', 'tabId', 'cwd', 'sessionValue'].some(key =>
+            typeof reader[key] !== 'string' || !reader[key])))) invalid();
   }
   for (const value of Object.values(state.inflight)) {
     if (typeof value.id !== 'string' || typeof value.stop !== 'string') invalid();

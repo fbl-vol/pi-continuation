@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Type } from 'typebox';
 import { ensureRoot, defaultRoot, readJson, atomicJson, claim, release } from './store.mjs';
 import { claimSupervisor, supervisorLockPath } from './supervisor-lock.mjs';
-import { sameOccupant, snapshot, isSettled, request as herdrRequest } from './herdr.mjs';
+import { busyReader, readerUpdates, sameOccupant, snapshot, isSettled, request as herdrRequest } from './herdr.mjs';
 import { observe } from './subscription.mjs';
 import { sendAction, ownerAlive, ownerServer } from './ipc.mjs';
 import { readSupervisor, readObservation, ownerDecisionEvidence, newSupervisor, isId as uuid,
@@ -217,6 +217,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     }
     if (changed) await commit();
   };
+  const pendingReaderUpdates = (workerId, stop) => {
+    const repair = state.repair[workerId];
+    if (repair?.stop === stop && repair.readers) return readerUpdates(repair.readers, lastSnapshot.agents);
+  };
   const attention = async () => {
     if (!active() || !allowExperimentalActivation || !subscriptionLive || state.paused) return [];
     const result = [];
@@ -239,8 +243,10 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           if (stop.outcome === 'completed' && (stop.taskQuestion || !isSettled(agent) || agent.completion_seq == null ||
               (!stop.hold && (await readPrerequisite(root, binding))?.status === 'waiting'))) continue;
         }
+        const updates = stop.outcome === 'completed' && !stop.hold ? pendingReaderUpdates(id, stop.stop) : undefined;
+        if (updates?.length === 0) continue;
         if (stop.outcome === 'blocked' ? !state.blocked[id].handled : state.handled[id] !== stop.stop)
-          result.push({ id, stop });
+          result.push({ id, stop, readerUpdates: updates });
       } catch (error) {
         // No observation yet is normal; a malformed/unreadable record is not.
         if (error.code !== 'ENOENT') report('read observation', error, diagnosticContext);
@@ -421,7 +427,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     }
     await commit();
     const evidence = [];
-    for (const { id, stop } of pending) {
+    for (const { id, stop, readerUpdates: updates } of pending) {
       try {
         const path = await checkpointPath(id);
         const reportText = await readFile(path, 'utf8');
@@ -429,7 +435,7 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           holdReason: stop.holdReason, holdPrompt: stop.holdPrompt,
           coordinatorBound: !!recipientFor(state, id),
           checkpointPath: path, reportHash: checkpointHash(reportText),
-          finalReply: stop.finalReply, statusEvidence: stop.statusEvidence,
+          finalReply: stop.finalReply, statusEvidence: stop.statusEvidence, readerUpdates: updates,
           checkpoint: reportText.slice(0, 4096) });
       } catch (error) {
         if (!state.workers[id].paused) {
@@ -470,7 +476,8 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
     });
     const candidates = [...Object.values(state.workers).filter(w => !w.stopped).map(w => w.paneId),
       ...Object.values(state.routes).map(r => r.coordinator?.paneId).filter(Boolean),
-      ...Object.values(state.workers).map(w => w.recipient?.paneId).filter(Boolean)];
+      ...Object.values(state.workers).map(w => w.recipient?.paneId).filter(Boolean),
+      ...Object.values(state.repair).flatMap(repair => repair.readers?.map(reader => reader.paneId) ?? [])];
     const paneIds = candidates.filter(id => discovery.agents.some(a => a.pane_id === id));
     const replacing = subscriptionLive;
     closeEvents?.();
@@ -1453,9 +1460,11 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
 
   pi.registerTool({
     name: 'continuation_disposition', label: 'Continuation disposition',
-    description: 'Disposition an exact stop. Resume, completion and handoff cite pinned checkpoint evidence. Completion and handoff require reportHash. Use completion only for the whole backlog; use handoff for a settled, unheld result awaiting owner review or coordination, without pausing the worker. Use blocker only when the worker cannot proceed, not for a separate rollout caveat. Blocker, decision or pause may cite final reply or labeled Herdr blocked status evidence. Never grants approval or lifts pauses.',
+    description: 'Disposition an exact stop. Use wait-for-readers when the coordinator has no useful work until its existing Herdr Pi readers settle; supply those reader pane IDs and cite the pinned checkpoint. This is not a pause or a completion. Resume, completion and handoff cite pinned checkpoint evidence. Completion and handoff require reportHash. Use completion only for the whole backlog; use handoff for a settled, unheld result awaiting owner review or coordination, without pausing the worker. Use blocker only when the worker cannot proceed, not for a separate rollout caveat. Blocker, decision or pause may cite final reply or labeled Herdr blocked status evidence. Never grants approval or lifts pauses.',
     parameters: Type.Object({ workerId: Type.String(), stop: Type.String(),
-      action: Type.Union([Type.Literal('resume'), Type.Literal('acknowledge'), Type.Literal('pause'), Type.Literal('notify')]),
+      action: Type.Union([Type.Literal('resume'), Type.Literal('acknowledge'), Type.Literal('pause'), Type.Literal('notify'),
+        Type.Literal('wait-for-readers')]),
+      readers: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 32, description: 'Existing reader pane IDs in this coordinator workspace; only for wait-for-readers.' })),
       kind: Type.Optional(Type.Union([Type.Literal('completion'), Type.Literal('handoff'), Type.Literal('blocker'), Type.Literal('decision')])),
       evidence: Type.String(), reportHash: Type.Optional(Type.String()) }),
     async execute(_toolCallId, args, _signal, _update, ctx) {
@@ -1524,6 +1533,23 @@ export function bindSupervisor(pi, { root = defaultRoot(), socketPath = process.
           await commit();
           return 'Worker checkpoint unreadable; only that worker paused';
         }
+        if (args.action === 'wait-for-readers') {
+          if (state.ownerWaits[args.workerId] || unresolvedDecisionAtStop(state.dispositions[args.workerId], args.stop))
+            return 'This worker already has a protected wait; reader wait not accepted.';
+          if (!checkpoint.includes(args.evidence.trim()) || !args.readers?.length)
+            return 'Reader wait requires pinned checkpoint evidence and the active reader pane IDs.';
+          const readers = [...new Set(args.readers)].map(id =>
+            busyReader(lastSnapshot.agents.find(agent => agent.pane_id === id)));
+          if (readers.some(reader => !reader || reader.paneId === binding.paneId || reader.workspaceId !== binding.workspaceId))
+            return 'A selected reader is no longer an exact working Pi session in this workspace. Check the current results or remaining readers before deciding.';
+          state.repair[args.workerId] = { stop: args.stop, count: 0, readers };
+          await commit();
+          attentionTurn = attentionTurn.filter(item => item.id !== args.workerId || item.stop !== args.stop);
+          await subscribe(ctx);
+          return 'Waiting for the observed readers; the coordinator stays supervised and will be reassessed when one settles or becomes unavailable.';
+        }
+        if (args.action === 'resume' && pendingReaderUpdates(args.workerId, args.stop)?.length === 0)
+          return 'The observed readers are still working. No continuation sent.';
         const plan = planDisposition(state, args, checkpoint,
           observation.finalReply ?? observation.statusEvidence ?? '');
         if (plan.kind === 'reject') return plan.message;
