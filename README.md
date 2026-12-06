@@ -2,7 +2,7 @@
 
 An experimental **ordinary Pi extension** for Herdr-managed Pi TUI sessions. It supervises explicitly enrolled workers and runs bounded read-only queues from ordinary chat. Load it through normal Pi startup; no SDK launcher, first-command-line-option rule or Pi fork is required. Installation alone registers and activates nothing.
 
-**This version: `v0.7.24`, for controlled trials—not general replacement readiness.** Check [GitHub releases](https://github.com/fbl-vol/pi-continuation/releases) for published versions; npm publication remains disabled (`private: true`). The coordinating-owner workflow was exercised in isolated tests and scripted Linux Pi/Herdr rehearsals. Representative real-agent and installed-release acceptance are not established. The known same-decision reassessment limitation remains. Native Windows and macOS runtime support is not verified; macOS validation is deferred. Existing-worker migration is not included. [The bounded parity scenarios](docs/extension-parity.md) define the outcome; [the contract](docs/contract.md) and [validation](docs/validation.md) describe protections and limits.
+**This version: `v0.7.25`, for controlled trials—not general replacement readiness.** Check [GitHub releases](https://github.com/fbl-vol/pi-continuation/releases) for published versions; npm publication remains disabled (`private: true`). The coordinating-owner workflow was exercised in isolated tests and scripted Linux Pi/Herdr rehearsals. Representative real-agent and installed-release acceptance are not established. The known same-decision reassessment limitation remains. Native Windows and macOS runtime support is not verified; macOS validation is deferred. Existing-worker migration is not included. [The bounded parity scenarios](docs/extension-parity.md) define the outcome; [the contract](docs/contract.md) and [validation](docs/validation.md) describe protections and limits.
 
 ## What it does
 
@@ -15,12 +15,12 @@ An experimental **ordinary Pi extension** for Herdr-managed Pi TUI sessions. It 
 - Bounds unchanged progress at two nudges and unresolved supervisor attention at one corrective wake before worker-local escalation. Material completion/blocker/decision notices go only to an exact coordinator; definite deferral stays pending, uncertainty pauses, stale completion is discarded.
 - Retains selected-worker ownership fencing and paused handoff/rollback history. Source preparation is not authorization to install an adapter or migrate live supervision.
 
-## Install v0.7.24 after publication
+## Install v0.7.25 after publication
 
 Once the tag is available on GitHub, start with a disposable Pi profile and disposable Herdr sessions. The installed Herdr Pi integration must report saved session identity and state. Earlier advanced-workflow trials used Linux with Pi 1.5.2 and Herdr 0.9.5 (protocol 22); alpha.2's downloaded package was discovered and bound with Pi 1.5.0 and 1.5.2 without a model request.
 
 ```sh
-pi install git:github.com/fbl-vol/pi-continuation@v0.7.24
+pi install git:github.com/fbl-vol/pi-continuation@v0.7.25
 ```
 
 Installation changes that profile's Pi settings; restart or reload the intended Pi session afterward. To upgrade an existing pinned installation, run the same install command with the new tag; `pi update --extensions` alone does not advance a pinned tag. Other running sessions keep their loaded code until individually restarted or reloaded. A full restart resolved a stale menu after `/reload` in a controlled trial; restart the intended session if reloading does not pick up the update. It does **not** register workers, activate scopes or replace an existing continuation owner. Use the explicit setup below. Do not run two continuation owners over the same worker or migrate an existing worker without a separately planned pilot.
@@ -30,7 +30,7 @@ Before using the launch, recovery or owner decision workflows, restart or reload
 To remove this package from the same profile:
 
 ```sh
-pi remove git:github.com/fbl-vol/pi-continuation@v0.7.24
+pi remove git:github.com/fbl-vol/pi-continuation@v0.7.25
 ```
 
 Removal does not delete retained continuation state or session history. Release tarballs are also available as GitHub assets. See [the changelog](CHANGELOG.md).
@@ -41,7 +41,7 @@ After a separately authorized installation, use `/start-implementation` in the p
 
 If the supervisor ended gracefully and its replacement is running, open `/continuation` in the exact surviving coordinating owner and choose **Restore read-only reviewer delegation** when offered. One confirmation restores read-only reviewer delegation to that replacement only. It cannot restore writer delegation, clear waits or pauses, or retry an earlier attempt. A shutdown without a recorded end (including one from an older build) is not eligible.
 
-Manual supervision of an existing session remains a distinct advanced path: use `/continuation` → **Start supervisor here** in the intended supervisor, then `/continuation` → **Join this session to supervision** in each selected worker. Each action retains its native confirmation. Manual setup is not a prerequisite to `/start-implementation`. Neither installation nor opening the menu enrolls workers.
+Manual supervision of an existing session remains a distinct advanced path: use `/continuation` → **Start supervisor here** in the intended supervisor, then `/continuation` → **Join this session to supervision** in each selected worker. Each action retains its native confirmation. Manual setup is not a prerequisite to `/start-implementation`. Neither installation nor opening the menu enrolls workers. Manual Join waits up to 15 seconds for the reply. If it is still awaiting confirmation, Pi can recognize the exact late commit without joining again. Separate holds and older ambiguous holds are not cleared.
 
 If a live supervisor loses its Herdr connection, use `/continuation` → **Start global supervision** in that same supervisor to reconnect. This removes only the pause imposed by the observation outage; manual pauses and uncertain deliveries remain. If the menu still reports a connection, handshake, or snapshot failure, restore Herdr access first. Older builds need `/reload` followed by **Start supervisor here**. An ownership or persistence error requires inspection, not reconnect.
 
@@ -134,7 +134,8 @@ v0.5.0 requires confirmed manual recovery for this case.
 ## Run a read-only reader queue (since v0.7.24)
 
 With a Continuation supervisor already running, ask for the work in ordinary
-chat in the Pi pane where you want the results. For example: “Review these four
+chat in the Pi pane where you want the results, including a pane already manually
+joined to supervision (since v0.7.25). For example: “Review these four
 records with two Luna readers. Reuse eligible readers, start only missing slots,
 and refill as results arrive.” Pi shows the exact tasks, model, and existing/new
 reader counts in one confirmation in that pane. Confirm once; there is no

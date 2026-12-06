@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.25] - 2026-12-06
+
+- Manual Join waits 15 seconds for the supervisor. If the exact join commits later, Pi confirms it automatically without joining again or clearing a separate hold. Older ambiguous holds are unchanged.
+- Manually supervised workers can confirm a read-only reader queue in ordinary chat without a separate delegation grant. Results and refills go through the same queue, with results delivered to the original session. Existing pause and no-replay protections still apply.
+
 ## [0.7.24] - 2026-12-06
 
 - Start a bounded read-only reader queue from ordinary chat with one native Pi confirmation and an already-running supervisor. Results go to the exact requesting session. Eligible readers take confirmed follow-up tasks after delivery, without another confirmation or pane split.
