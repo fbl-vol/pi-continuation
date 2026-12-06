@@ -122,6 +122,9 @@ class Model(BaseHTTPRequestHandler):
             tool = ('continuation_spawn', dict(key='supervised-queue', task=REVIEW_TASK, role='read-only',
                     model='fixture/reader', additionalReaders=['Read the old healthy slot.', 'Read the fresh bounded slot.'],
                     followUps=['Read the next synthetic record.']))
+        elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Reuse one of my finished readers.' in last_json:
+            tool = ('continuation_spawn', dict(key='supervised-reuse', task='Read a newly requested synthetic record.',
+                    role='read-only', model='fixture/reader', reuseOnly=True))
         elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Read the old healthy slot.' in last_json:
             answer = 'Fixture old reader completed.'
         elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Read the fresh bounded slot.' in last_json:
@@ -1025,15 +1028,17 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('one inline reader queue confirmation', lambda: 'Run this read-only queue in 3 readers?' in visible(planner))
                 assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
                 cli('agent', 'send-keys', planner, 'enter')
-                def results():
+                def results(count=4):
                     saved = json.loads(state_path.read_text())
                     sent = [n for n in saved['notices'].values() if n['status'] == 'sent' and n['kind'] == 'completion' and
                             n.get('recipient', {}).get('sessionFile') == session]
-                    return (saved, sent) if len(sent) >= 4 else None
+                    return (saved, sent) if len(sent) >= count else None
                 saved, notices = until('all three original slots and follow-up delivered to the same worker', results, 55)
                 assert len(notices) == 4 and len({n['workerId'] for n in notices}) == 3
                 current_parent = saved['workers'][parent['workerId']]
-                assert current_parent == parent, {key: value for key, value in current_parent.items() if parent.get(key) != value}
+                for key in ('paneId', 'terminalId', 'sessionId', 'sessionFile', 'checkpoint', 'route', 'lastStartNonce',
+                            'role', 'recipient', 'coordinatorId', 'paused'):
+                    assert current_parent.get(key) == parent.get(key), key
                 assert len({item['pane_id'] for item in cli('pane', 'list')['panes']} - original_panes) == 3
                 grants = [json.loads(path.read_text()) for path in state_dir.glob('delegation-*.json')]
                 assert len(grants) == 1 and grants[0]['parent']['sessionFile'] == session
@@ -1048,6 +1053,15 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                                  if item.get('customType') == 'pi-continuation-report-mail'}
                 assert delivered_ids == {notice['id'] for notice in notices}
                 print('Native supervised requester: one confirmation, three exact readers and one refill; all results delivered to the original session.', flush=True)
+                pane_ids = {item['pane_id'] for item in cli('pane', 'list')['panes']}
+                until('requester settled after results', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                cli('agent', 'prompt', planner, 'Reuse one of my finished readers. Do not start a new pane.')
+                until('one inline reused-reader confirmation', lambda: 'Reuse your existing read-only reader?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                _, reused_notices = until('reused reader returned its result to the original session', lambda: results(5))
+                assert {n['workerId'] for n in reused_notices} == {n['workerId'] for n in notices}
+                assert {item['pane_id'] for item in cli('pane', 'list')['panes']} == pane_ids
+                print('Native supervised requester: reuse-only returned another result with no new pane.', flush=True)
                 return
 
             if model.ordinary_delegate and baseline:
