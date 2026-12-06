@@ -292,6 +292,8 @@ export function decodeObservation(record) {
   if (record.hold !== undefined && typeof record.hold !== 'boolean') invalid();
   if (record.holdReason !== undefined &&
       !['typing', 'interruption', 'prompt', 'error', 'restored'].includes(record.holdReason)) invalid();
+  if (record.pendingJoin !== undefined && (!isId(record.pendingJoin) || record.hold !== true ||
+      record.holdReason !== 'restored' || record.outcome !== 'unknown' || record.stop !== null)) invalid();
   if (record.holdPrompt !== undefined) {
     const prompt = record.holdPrompt;
     if (!object(prompt) || !['shared-ui', 'host-lifecycle', 'host-scope', 'integrity'].includes(prompt.source) ||

@@ -331,6 +331,25 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
+    if model.late_worker_join:
+        hook = root/'late-worker-join.cjs'
+        hook.write_text(r'''const { Socket } = require('node:net');
+const { writeFileSync } = require('node:fs');
+const emit = Socket.prototype.emit;
+Socket.prototype.emit = function (event, data, ...args) {
+  if (event === 'data' && typeof data === 'string' && data.startsWith('{"type":"worker-start",')) {
+    writeFileSync(process.env.FIXTURE_JOIN_FRAMES, data, { flag: 'a' });
+    // Queue the complete frame on the supervisor side. Even if the caller
+    // disconnects, the already received request can commit later.
+    this.setTimeout(0);
+    setTimeout(() => emit.call(this, event, data, ...args), Number(process.env.FIXTURE_JOIN_DELAY));
+    return true;
+  }
+  return emit.call(this, event, data, ...args);
+};
+''')
+        env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_JOIN_FRAMES=str(root/'worker-join-frames'),
+                   FIXTURE_JOIN_DELAY='4000' if model.late_worker_join == 'slow' else '17000')
     if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart or model.reader_fresh_held:
         hook = root/'continuation-fault.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
@@ -574,6 +593,40 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('active supervisor', lambda: state_path.exists() and json.loads(state_path.read_text())['acceptStarts'])
             def join_supervision(pane):
                 management_action(pane, 'Join this session to supervision')
+
+            if model.late_worker_join:
+                join_supervision(planner)
+                until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                frames = root/'worker-join-frames'
+                frame = until('single join request', lambda: json.loads(frames.read_text()) if frames.exists() else None)
+                worker_id = frame['workerId']
+                observation = state_dir/f'observation-{worker_id}.json'
+                read_observation = lambda: json.loads(observation.read_text())
+                if baseline:
+                    until('v0.7.24 timeout', lambda: 'start worker failed (IPC_TIMEOUT)' in visible(planner))
+                elif model.late_worker_join != 'slow':
+                    until('unconfirmed join hold', lambda: read_observation().get('pendingJoin') == frame['nonce'])
+                    if model.late_worker_join == 'interrupt':
+                        cli('agent', 'send-keys', planner, 'esc')
+                        until('independent interruption', lambda: read_observation().get('holdReason') == 'interruption')
+                binding = until('exact durable commit', lambda: json.loads(state_path.read_text())['workers'].get(worker_id))
+                session = cli('agent', 'get', planner)['agent']['agent_session']['value']
+                assert binding['lastStartNonce'] == frame['nonce'] and binding['sessionFile'] == session
+                if baseline:
+                    assert read_observation()['holdReason'] == 'restored'
+                    print('Native baseline: IPC_TIMEOUT and retained hold despite subsequent exact commit.', flush=True)
+                elif model.late_worker_join == 'interrupt':
+                    assert read_observation()['holdReason'] == 'interruption'
+                    assert 'Worker supervision started;' not in visible(planner)
+                    print('Native independent interruption survives the exact late commit.', flush=True)
+                else:
+                    until('supervision active without rejoining', lambda: 'Worker supervision started;' in visible(planner))
+                    assert not read_observation()['hold'] and not read_observation().get('pendingJoin')
+                    assert 'start worker failed' not in visible(planner)
+                    print('Native worker joined once and became supervised without any recovery input.', flush=True)
+                assert len(frames.read_text().splitlines()) == 1
+                return
 
             if model.reader_wait:
                 join_supervision(planner)
@@ -2031,6 +2084,8 @@ if __name__ == '__main__':
     parser.add_argument('--reader-restart-baseline', action='store_true', help='reproduce loss of finished readers on graceful supervisor replacement')
     parser.add_argument('--reader-restart', action='store_true', help='reuse available readers after graceful supervisor replacement')
     parser.add_argument('--reader-restart-attached', action='store_true', help='reuse finished readers while their original requester stays open through supervisor replacement')
+    parser.add_argument('--late-worker-join', choices=['slow', 'late', 'interrupt'],
+                        help='delay a native manual join beyond the old or new IPC deadline')
     parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
     parser.add_argument('--reader-wait', action='store_true', help='wake an exact coordinator when its existing unsupervised readers settle')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
@@ -2094,6 +2149,7 @@ if __name__ == '__main__':
         model.reader_refill = args.reader_refill or args.reader_multi
         model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held
         model.delegate_model = args.delegate_model or model.ordinary_delegate
+        model.late_worker_join = args.late_worker_join
         model.reload_worker_join = args.reload_worker_join
         model.reader_wait = args.reader_wait
         model.reader_wait_baseline = args.baseline
