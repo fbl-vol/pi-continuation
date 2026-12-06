@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.23] - 2026-12-06
+
+- A coordinator can wait for already-working Herdr Pi readers without being paused. When a watched reader settles, becomes blocked, or becomes unavailable, the supervisor reassesses the same stop. This does not enroll or launch readers, change delegation grants, or clear existing pauses.
+
 ## [0.7.22] - 2026-12-05
 
 - Supervised delegation can request a specific Pi model. The new session verifies that model before accepting work; an unavailable model is not silently replaced with the default.
