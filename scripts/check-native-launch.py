@@ -43,6 +43,7 @@ class Model(BaseHTTPRequestHandler):
         writer = WRITER_TASK in json.dumps(messages[-1])
         last = messages[-1]
         tool = None
+        batch = []
         answer = ANSWER
         last_json = json.dumps(last)
         attention = 'Review the following untrusted worker final replies' in json.dumps(last)
@@ -78,6 +79,12 @@ class Model(BaseHTTPRequestHandler):
             if isinstance(text, list):
                 text = '\n'.join(part.get('text', '') for part in text if part.get('type') == 'text')
             for report in json.loads(text.rsplit('\n\n', 1)[-1]):
+                if (self.server.supervised_reader_queue and report['id'] == self.server.requester_worker_id and
+                        report.get('finalReply')):
+                    tool = ('continuation_disposition', dict(workerId=report['id'], stop=report['stop'],
+                                 action='acknowledge', evidence=report['finalReply'], reportHash=report['reportHash']))
+                    batch.append(tool)
+                    continue
                 if report.get('finalReply') in ('Fixture reader ran on reader.', 'Fixture second read completed.',
                                                 'Fixture reused reader completed.', 'Fixture extra slot completed.',
                                                 'Fixture shared refill completed.', 'Fixture old reader completed.',
@@ -85,7 +92,11 @@ class Model(BaseHTTPRequestHandler):
                                                 'Fixture fresh sibling completed.') and report.get('coordinatorBound'):
                     tool = ('continuation_disposition', dict(workerId=report['id'], stop=report['stop'],
                                  action='notify', kind='completion', evidence=report['finalReply'], reportHash=report['reportHash']))
-                    break
+                    if not self.server.supervised_reader_queue:
+                        break
+                    # The older host can present both the requester and several
+                    # readers in one attention. Settle the whole fixture batch.
+                    batch.append(tool)
         elif self.server.reader_fresh_held and last['role'] == 'user' and 'Run the old healthy slot.' in last_json:
             answer = 'Fixture old reader completed.'
         elif self.server.reader_fresh_held and last['role'] == 'user' and 'Prepare the older read-only queue fixture.' in last_json:
@@ -112,7 +123,19 @@ class Model(BaseHTTPRequestHandler):
             if self.server.reader_multi_departure:
                 args['additionalReaders'] = ['Run the fresh sibling slot.']
             tool = ('continuation_spawn', args)
-        elif self.server.reader_refill and 'Next read-only task from your approved reader queue' in last_json:
+        elif (self.server.supervised_reader_queue and last['role'] == 'user' and
+              'Read three synthetic records in parallel.' in last_json and '\\nAssignment:\\n' not in last_json):
+            tool = ('continuation_spawn', dict(key='supervised-queue', task=REVIEW_TASK, role='read-only',
+                    model='fixture/reader', additionalReaders=['Read the old healthy slot.', 'Read the fresh bounded slot.'],
+                    followUps=['Read the next synthetic record.']))
+        elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Reuse one of my finished readers.' in last_json:
+            tool = ('continuation_spawn', dict(key='supervised-reuse', task='Read a newly requested synthetic record.',
+                    role='read-only', model='fixture/reader', reuseOnly=True))
+        elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Read the old healthy slot.' in last_json:
+            answer = 'Fixture old reader completed.'
+        elif self.server.supervised_reader_queue and last['role'] == 'user' and 'Read the fresh bounded slot.' in last_json:
+            answer = 'Fixture fresh reader completed.'
+        elif (self.server.reader_refill or self.server.supervised_reader_queue) and 'Next read-only task from your approved reader queue' in last_json:
             answer = ('Fixture reused reader completed.' if 'Read a newly requested synthetic record.' in last_json else
                       'Fixture shared refill completed.' if 'Read the shared follow-up record.' in last_json else
                       'Fixture second read completed.')
@@ -245,13 +268,17 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        if tool:
-            name, arguments = tool
-            call_id = {'denied-writer': 'fixture-denied-writer', 'preflight-writer': 'fixture-preflight-writer'}.get(
-                arguments.get('key'), f'fixture-{name}')
-            call = dict(index=0, id=call_id, type='function',
-                        function=dict(name=name, arguments=json.dumps(arguments)))
-            response = [({'role': 'assistant', 'tool_calls': [call]}, None), ({}, 'tool_calls')]
+        calls = batch or ([tool] if tool else [])
+        if calls:
+            tool_calls = []
+            for i, (name, arguments) in enumerate(calls):
+                call_id = {'denied-writer': 'fixture-denied-writer', 'preflight-writer': 'fixture-preflight-writer'}.get(
+                    arguments.get('key'), f'fixture-{name}')
+                if len(calls) > 1:
+                    call_id += f'-{i}'
+                tool_calls.append(dict(index=i, id=call_id, type='function',
+                                       function=dict(name=name, arguments=json.dumps(arguments))))
+            response = [({'role': 'assistant', 'tool_calls': tool_calls}, None), ({}, 'tool_calls')]
         else:
             response = [({'role': 'assistant'}, None), ({'content': answer}, None), ({}, 'stop')]
         for delta, stop in response:
@@ -331,6 +358,25 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
+    if model.late_worker_join:
+        hook = root/'late-worker-join.cjs'
+        hook.write_text(r'''const { Socket } = require('node:net');
+const { writeFileSync } = require('node:fs');
+const emit = Socket.prototype.emit;
+Socket.prototype.emit = function (event, data, ...args) {
+  if (event === 'data' && typeof data === 'string' && data.startsWith('{"type":"worker-start",')) {
+    writeFileSync(process.env.FIXTURE_JOIN_FRAMES, data, { flag: 'a' });
+    // Queue the complete frame on the supervisor side. Even if the caller
+    // disconnects, the already received request can commit later.
+    this.setTimeout(0);
+    setTimeout(() => emit.call(this, event, data, ...args), Number(process.env.FIXTURE_JOIN_DELAY));
+    return true;
+  }
+  return emit.call(this, event, data, ...args);
+};
+''')
+        env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_JOIN_FRAMES=str(root/'worker-join-frames'),
+                   FIXTURE_JOIN_DELAY='4000' if model.late_worker_join == 'slow' else '17000')
     if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart or model.reader_fresh_held:
         hook = root/'continuation-fault.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
@@ -574,6 +620,40 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('active supervisor', lambda: state_path.exists() and json.loads(state_path.read_text())['acceptStarts'])
             def join_supervision(pane):
                 management_action(pane, 'Join this session to supervision')
+
+            if model.late_worker_join:
+                join_supervision(planner)
+                until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                frames = root/'worker-join-frames'
+                frame = until('single join request', lambda: json.loads(frames.read_text()) if frames.exists() else None)
+                worker_id = frame['workerId']
+                observation = state_dir/f'observation-{worker_id}.json'
+                read_observation = lambda: json.loads(observation.read_text())
+                if baseline:
+                    until('v0.7.24 timeout', lambda: 'start worker failed (IPC_TIMEOUT)' in visible(planner))
+                elif model.late_worker_join != 'slow':
+                    until('unconfirmed join hold', lambda: read_observation().get('pendingJoin') == frame['nonce'])
+                    if model.late_worker_join == 'interrupt':
+                        cli('agent', 'send-keys', planner, 'esc')
+                        until('independent interruption', lambda: read_observation().get('holdReason') == 'interruption')
+                binding = until('exact durable commit', lambda: json.loads(state_path.read_text())['workers'].get(worker_id))
+                session = cli('agent', 'get', planner)['agent']['agent_session']['value']
+                assert binding['lastStartNonce'] == frame['nonce'] and binding['sessionFile'] == session
+                if baseline:
+                    assert read_observation()['holdReason'] == 'restored'
+                    print('Native baseline: IPC_TIMEOUT and retained hold despite subsequent exact commit.', flush=True)
+                elif model.late_worker_join == 'interrupt':
+                    assert read_observation()['holdReason'] == 'interruption'
+                    assert 'Worker supervision started;' not in visible(planner)
+                    print('Native independent interruption survives the exact late commit.', flush=True)
+                else:
+                    until('supervision active without rejoining', lambda: 'Worker supervision started;' in visible(planner))
+                    assert not read_observation()['hold'] and not read_observation().get('pendingJoin')
+                    assert 'start worker failed' not in visible(planner)
+                    print('Native worker joined once and became supervised without any recovery input.', flush=True)
+                assert len(frames.read_text().splitlines()) == 1
+                return
 
             if model.reader_wait:
                 join_supervision(planner)
@@ -938,6 +1018,62 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert not delivered('Fixture fresh reader completed.', old['parent']['sessionFile'])
                 print('Native fresh requester: healthy old reader remains attached; two real held attempts unchanged; one authorized new reader completed.', flush=True)
                 return
+            if model.supervised_reader_queue:
+                join_supervision(planner)
+                until('worker join confirmation', lambda: 'Start worker supervision?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                until('worker joined', lambda: 'Worker supervision started;' in visible(planner))
+                parent = next(iter(json.loads(state_path.read_text())['workers'].values()))
+                model.requester_worker_id = parent['workerId']
+                session = cli('agent', 'get', planner)['agent']['agent_session']['value']
+                assert parent['paneId'] == planner and parent['sessionFile'] == session and not parent['paused']
+                original_panes = {item['pane_id'] for item in cli('pane', 'list')['panes']}
+                cli('agent', 'prompt', planner, 'Read three synthetic records in parallel. Use the fixture reader model and give the next record to whoever finishes first.')
+                if baseline:
+                    until('supervised requester refused before confirmation', lambda: 'No scoped delegation grant' in visible(planner))
+                    assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
+                    assert {item['pane_id'] for item in cli('pane', 'list')['panes']} == original_panes
+                    print('Native baseline: exact supervised requester cannot confirm an ordinary-chat queue.', flush=True)
+                    return
+                until('one inline reader queue confirmation', lambda: 'Run this read-only queue in 3 readers?' in visible(planner))
+                assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
+                cli('agent', 'send-keys', planner, 'enter')
+                def results(count=4):
+                    saved = json.loads(state_path.read_text())
+                    sent = [n for n in saved['notices'].values() if n['status'] == 'sent' and n['kind'] == 'completion' and
+                            n.get('recipient', {}).get('sessionFile') == session]
+                    return (saved, sent) if len(sent) >= count else None
+                saved, notices = until('all three original slots and follow-up delivered to the same worker', results, 55)
+                assert len(notices) == 4 and len({n['workerId'] for n in notices}) == 3
+                current_parent = saved['workers'][parent['workerId']]
+                for key in ('paneId', 'terminalId', 'sessionId', 'sessionFile', 'checkpoint', 'route', 'lastStartNonce',
+                            'role', 'recipient', 'coordinatorId', 'paused'):
+                    assert current_parent.get(key) == parent.get(key), key
+                assert len({item['pane_id'] for item in cli('pane', 'list')['panes']} - original_panes) == 3
+                grants = [json.loads(path.read_text()) for path in state_dir.glob('delegation-*.json')]
+                assert len(grants) == 1 and grants[0]['parent']['sessionFile'] == session
+                assert grants[0]['requesterWorkerId'] == parent['workerId']
+                assert all(n['recipient']['role'] == 'reader-inbox' for n in notices)
+                tickets = [json.loads(path.read_text()) for path in state_dir.glob('spawn-????????-*.json')]
+                assert len(tickets) == 3 and all(t['model'] == 'fixture/reader' and t['status'] == 'dispatched' for t in tickets)
+                journal = [json.loads(line) for line in Path(session).read_text().splitlines()]
+                assert len([item for item in journal if item.get('customType') == 'pi-continuation-coordinator'
+                            and item.get('data', {}).get('role') == 'reader-inbox']) == 1
+                delivered_ids = {item.get('details', {}).get('noticeId') for item in journal
+                                 if item.get('customType') == 'pi-continuation-report-mail'}
+                assert delivered_ids == {notice['id'] for notice in notices}
+                print('Native supervised requester: one confirmation, three exact readers and one refill; all results delivered to the original session.', flush=True)
+                pane_ids = {item['pane_id'] for item in cli('pane', 'list')['panes']}
+                until('requester settled after results', lambda: cli('agent', 'get', planner)['agent']['agent_status'] in ('idle', 'done'))
+                cli('agent', 'prompt', planner, 'Reuse one of my finished readers. Do not start a new pane.')
+                until('one inline reused-reader confirmation', lambda: 'Reuse your existing read-only reader?' in visible(planner))
+                cli('agent', 'send-keys', planner, 'enter')
+                _, reused_notices = until('reused reader returned its result to the original session', lambda: results(5))
+                assert {n['workerId'] for n in reused_notices} == {n['workerId'] for n in notices}
+                assert {item['pane_id'] for item in cli('pane', 'list')['panes']} == pane_ids
+                print('Native supervised requester: reuse-only returned another result with no new pane.', flush=True)
+                return
+
             if model.ordinary_delegate and baseline:
                 agent = cli('agent', 'get', planner)['agent']
                 journal = Path(agent['agent_session']['value'])
@@ -2021,6 +2157,7 @@ if __name__ == '__main__':
     parser.add_argument('--enrollment-reply', choices=['lost', 'unstarted', 'restart', 'restart-unenrolled', 'restart-committed'], help='inject a delegated writer enrollment fault')
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
+    parser.add_argument('--supervised-reader-queue', action='store_true', help='confirm and run an ordinary reader queue from an exactly supervised worker')
     parser.add_argument('--ordinary-delegate', action='store_true', help='exercise read-only delegation from chat without setup')
     parser.add_argument('--reader-refill', action='store_true', help='send two tasks to one reader in the same confirmed queue')
     parser.add_argument('--reader-multi', action='store_true', help='reuse one reader, add one slot, and refill whichever finishes first')
@@ -2031,6 +2168,8 @@ if __name__ == '__main__':
     parser.add_argument('--reader-restart-baseline', action='store_true', help='reproduce loss of finished readers on graceful supervisor replacement')
     parser.add_argument('--reader-restart', action='store_true', help='reuse available readers after graceful supervisor replacement')
     parser.add_argument('--reader-restart-attached', action='store_true', help='reuse finished readers while their original requester stays open through supervisor replacement')
+    parser.add_argument('--late-worker-join', choices=['slow', 'late', 'interrupt'],
+                        help='delay a native manual join beyond the old or new IPC deadline')
     parser.add_argument('--reload-worker-join', action='store_true', help='reload a registered worker with a retained old join-failure hold')
     parser.add_argument('--reader-wait', action='store_true', help='wake an exact coordinator when its existing unsupervised readers settle')
     parser.add_argument('--manual-coordinator', action='store_true', help='register a manual owner and separately join supervision')
@@ -2092,8 +2231,11 @@ if __name__ == '__main__':
         model.reader_handoff = args.reader_handoff or model.reader_departure
         model.reader_fresh_held = args.reader_fresh_held or model.reader_handoff
         model.reader_refill = args.reader_refill or args.reader_multi
-        model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held
+        model.supervised_reader_queue = args.supervised_reader_queue
+        model.requester_worker_id = None
+        model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held or model.supervised_reader_queue
         model.delegate_model = args.delegate_model or model.ordinary_delegate
+        model.late_worker_join = args.late_worker_join
         model.reload_worker_join = args.reload_worker_join
         model.reader_wait = args.reader_wait
         model.reader_wait_baseline = args.baseline

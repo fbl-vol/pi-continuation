@@ -39,7 +39,7 @@ export async function pinnedCheckpoint(root, workerId, binding) {
   return path;
 }
 
-export async function workerCandidate(root, workerId, route, state, live, supervisorPane) {
+export async function workerCandidate(root, workerId, route, state, live, supervisorPane, returning) {
   const record = await readWorkerRegistration(root, workerId);
   if (state.retiredWorkers?.[workerId] || Object.values(state.retiredWorkers ?? {}).some(old =>
     old.sessionId === record.sessionId || old.sessionFile === record.sessionFile))
@@ -54,10 +54,14 @@ export async function workerCandidate(root, workerId, route, state, live, superv
   if (Object.values(state.routes).some(r => r.coordinator &&
       (r.coordinator.paneId === binding.paneId || r.coordinator.sessionId === binding.sessionId)))
     throw new Error('A coordinator cannot become a worker');
-  if (Object.values(state.workers).some(w => w.recipient &&
-      (w.recipient.paneId === binding.paneId || w.recipient.sessionId === binding.sessionId) &&
-      (binding.role !== 'owner' || w.recipient.id !== binding.coordinatorId ||
-        w.recipient.sessionId !== binding.sessionId)))
+  if (Object.values(state.workers).some(w => {
+    const recipient = w.recipient;
+    if (!recipient || (recipient.paneId !== binding.paneId && recipient.sessionId !== binding.sessionId)) return false;
+    if (binding.role === 'owner' && recipient.id === binding.coordinatorId && recipient.sessionId === binding.sessionId)
+      return false;
+    return !(returning && recipient.role === 'reader-inbox' && sameOccupant(agent, recipient) &&
+      recipient.sessionId === binding.sessionId && recipient.sessionFile === binding.sessionFile);
+  }))
     throw new Error('A material-notice recipient cannot become a worker');
   if (binding.role === 'owner') {
     if (!isId(binding.coordinatorId)) throw new Error('Owner requires an exact coordinator registration');
@@ -114,12 +118,12 @@ export async function workerStartCandidate(root, request, state, live, superviso
   // request must still name the exact collision that the human confirmed.
   if (request.replaceWorkerId && !repeated && replacement?.workerId !== request.replaceWorkerId)
     throw Object.assign(new Error('Replacement binding changed'), { code: 'WORKER_CONFLICT' });
-  const candidate = await workerCandidate(root, request.workerId, route, others, live, supervisorPane);
+  const candidate = await workerCandidate(root, request.workerId, route, others, live, supervisorPane, !!existing);
   if (delegated?.displayLabel) candidate.displayLabel = delegated.displayLabel;
   if (delegated?.recipient) {
     candidate.recipient = await coordinatorCandidate(root, delegated.recipient.id, others, live, supervisorPane);
     if (candidate.recipient.role === 'reader-inbox' &&
-        (delegated.role !== 'read-only' || delegated.parentWorkerId ||
+        (delegated.role !== 'read-only' ||
           candidate.recipient.paneId !== delegated.parent.paneId ||
           candidate.recipient.sessionId !== delegated.parent.sessionId ||
           candidate.recipient.sessionFile !== delegated.parent.sessionFile))
@@ -145,8 +149,8 @@ export async function coordinatorCandidate(root, id, state, live, supervisorPane
   if (!sameOccupant(agent, binding) || binding.sessionId === state.supervisorSession ||
       agent.pane_id === supervisorPane) throw new Error('Coordinator identity mismatch');
   const worker = Object.values(state.workers).find(w => w.paneId === binding.paneId || w.sessionId === binding.sessionId);
-  if (worker && (record.role !== 'owner' || worker.role !== 'owner' ||
-      worker.paneId !== binding.paneId || worker.sessionId !== binding.sessionId ||
+  if (worker && (!(record.role === 'reader-inbox' || (record.role === 'owner' && worker.role === 'owner')) ||
+      !sameOccupant(agent, worker) || worker.sessionId !== binding.sessionId ||
       worker.sessionFile !== binding.sessionFile))
     throw new Error('A worker cannot become a coordinator');
   return { ...binding, ...(['owner', 'reader-inbox'].includes(record.role) ? { role: record.role } : {}) };

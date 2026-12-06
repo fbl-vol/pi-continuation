@@ -15,7 +15,7 @@ import { currentSession } from './session.mjs';
 import { unresolvedDecisionAtStop } from './policy.mjs';
 import { agreedLaunchScope, managedCheckpointPath } from './checkpoint.mjs';
 import { isSettled, request, sameOccupant, snapshot } from './herdr.mjs';
-import { findReusableReader } from './reader-queue.mjs';
+import { findReusableReader, readerRequesterEligible } from './reader-queue.mjs';
 import { listenJson, ownerAlive, sendAction, supportsAssignmentAbandonment } from './ipc.mjs';
 import { observationOperations } from './diagnostics.mjs';
 
@@ -407,6 +407,7 @@ export async function delegationAuthority(root, reference, binding, commandEvide
   }
   state ??= await delegationOwner(root, grant);
   if (state.routes[binding.workspaceId]?.paused) refuse('Delegation route is paused');
+  if (!await readerRequesterEligible(root, state, grant)) refuse('Reader requester is paused, held, or no longer the same worker');
   // A planning session may occupy a historical pane. The checkout check,
   // not a pane-only match, decides whether that prior binding blocks launch.
   const worker = Object.values(state.workers).find(w => w.sessionId === binding.sessionId ||
@@ -479,7 +480,8 @@ export async function delegatedStart(root, id, record, state, live) {
   if (Object.values(state.workers).some(w => w.paneId === record.paneId || w.sessionId === record.sessionId))
     refuse('Delegated enrollment cannot replace or reactivate an existing worker');
   if (grant.chatReader) {
-    if (!matchesChatLaunch(grant.chatReader, spawn) || !grant.readerInboxId || spawn.recipient?.id !== grant.readerInboxId)
+    if (!matchesChatLaunch(grant.chatReader, spawn) || !grant.readerInboxId ||
+        spawn.recipient?.id !== grant.readerInboxId || spawn.parentWorkerId !== grant.requesterWorkerId)
       refuse('Reader enrollment does not match the confirmed assignment and inbox');
   } else if (spawn.recipient && (!state.workers[spawn.parentWorkerId] ||
       state.workers[spawn.parentWorkerId].recipient?.id !== spawn.recipient.id &&
@@ -2122,13 +2124,14 @@ export async function spawnDelegated({ root, socketPath, paneId, ctx, reference,
   const readerInboxId = authority.grant.readerInboxId;
   const recipient = readerInboxId ? { id: readerInboxId } : ownerLaunch ? undefined :
     parentWorker?.recipient ?? (parentWorker?.role === 'owner' ? { id: parentWorker.coordinatorId } : undefined);
+  const parentWorkerId = readerInboxId ? authority.grant.requesterWorkerId : recipient && parentWorker?.workerId;
   const resumingClose = !!retry?.recoveringClose;
   const confirmedRetry = !!retry && confirmedRetryAbandonment(authority.grant, retry);
   if (retryAbandonAssignment && (!ownerLaunch || !retry || resumingClose || authority.grant.closeAssignment ||
       retry.closeRequested || retry.abandonRequested)) refuse('Prior launch cannot adopt the abandonment choice');
   const spawn = retry ?? { id, grantId: authority.grant.id, authority: reference, ownerToken: authority.ownerToken,
     parent, role, key, task, status: 'prepared', at: new Date().toISOString(),
-    ...(recipient ? { recipient } : {}), ...(recipient && parentWorker ? { parentWorkerId: parentWorker.workerId } : {}) };
+    ...(recipient ? { recipient } : {}), ...(parentWorkerId ? { parentWorkerId } : {}) };
   if (selectedModel) spawn.model = selectedModel;
   if (!retry) await claim(spawnPath(root, id), spawn);
   const save = async status => { spawn.status = status; await atomicJson(spawnPath(root, id), spawn); };
@@ -3103,13 +3106,16 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
   let readerTurn;
   async function confirmChatReader(ctx, args, version, signal) {
     const turn = readerTurn;
-    if (!registerReaderInbox || !turn || turn.used || args.role !== 'read-only' || worker.registered || worker.hold || worker.promptBlocked)
+    if (!registerReaderInbox || !turn || turn.used || args.role !== 'read-only')
       refuse('No scoped delegation grant; brainstorming or tool text is not delegation authority');
     turn.used = true;
     const session = currentSession(ctx);
+    const requesterWorkerId = worker.workerId;
     const eligible = () => readerTurn === turn && generation === version && !signal?.aborted &&
       currentSession(ctx).id === session.id && currentSession(ctx).file === session.file &&
-      !worker.registered && !worker.hold && !worker.promptBlocked;
+      worker.workerId === requesterWorkerId && !worker.hold && !worker.promptBlocked;
+    await worker.flushObservations();
+    if (!eligible()) refuse('Reader requester is held or the request changed');
     const state = await readSupervisor(root);
     const live = await snapshot(socketPath);
     const parent = nativeBinding(live.agents.find(agent => agent.pane_id === paneId), session, ctx.cwd);
@@ -3137,13 +3143,19 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     }
     if (reuseOnly && !reusable.length)
       refuse(`No eligible existing ${selectedModel} reader is attached to this session. No pane started.`);
-    const grant = { id: randomUUID(), parent, cwd: await realpath(ctx.cwd), scope: turn.text, role: 'read-only',
+    const grant = { id: randomUUID(), parent, ...(requesterWorkerId ? { requesterWorkerId } : {}),
+      cwd: await realpath(ctx.cwd), scope: turn.text, role: 'read-only',
       ownerToken: state.ownerToken, supervisorSession: state.supervisorSession, revoked: false,
       chatReader: { model: selectedModel, launches }, readerReuse: reusable,
       ...(reusable.length || followUps.length ? { readerQueue: { model: selectedModel, initial: firstTasks,
         tasks: [...waiting, ...followUps].map(text => ({ id: randomUUID(), text })) } } : {}) };
-    await delegationOwner(root, grant);
-    if (state.routes[parent.workspaceId]?.paused || !eligible()) refuse('Reader launch is paused or the request changed');
+    const checkRequester = async () => {
+      const saved = await delegationOwner(root, grant);
+      if (saved.routes[parent.workspaceId]?.paused || !await readerRequesterEligible(root, saved, grant) || !eligible())
+        refuse('Reader requester is paused, held, or the request changed');
+      return saved;
+    };
+    await checkRequester();
     const assignments = tasks.map((text, i) => `${i + 1}. ${text}`).join('\n');
     const count = reusable.length + launches.length;
     const title = count > 1 ? `Run this read-only queue in ${count} readers?` :
@@ -3154,12 +3166,11 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     const confirmed = await worker.confirmDelegation(ctx, title,
       `Your request:\n${turn.text}\n\n${reusable.length} existing; ${launches.length} new.${handoff}\n\nTasks:\n${assignments}\n\nModel: ${selectedModel ?? 'Pi default'}`);
     if (!confirmed || !eligible()) refuse('Reader launch was not confirmed. No reader started.');
-    await delegationOwner(root, grant);
-    if (!eligible()) refuse('The requesting session changed. No reader started.');
+    await checkRequester();
     const inbox = await registerReaderInbox(ctx);
     if (!eligible() || !sameSession(session, inbox)) refuse('The requesting session changed. No reader started.');
     grant.readerInboxId = inbox.id;
-    const current = await readSupervisor(root);
+    const current = await checkRequester();
     const latest = await snapshot(socketPath);
     const checked = [];
     for (const reuse of reusable) {
@@ -3225,7 +3236,7 @@ export function bindDelegation(pi, worker, { root = defaultRoot(), socketPath = 
     if (event.source !== 'extension') generation++;
     queueInput = queueTurn = readerInput = readerTurn = undefined;
     if (event.source === 'interactive' && ctx.mode === 'tui' && ctx.isIdle() && socketPath && paneId &&
-        process.env.HERDR_ENV === '1' && !worker.registered && Buffer.byteLength(event.text) <= 8000)
+        process.env.HERDR_ENV === '1' && Buffer.byteLength(event.text) <= 8000)
       readerInput = event.text;
     if (event.source === 'interactive' && ctx.mode === 'tui' && ctx.isIdle() && socketPath && paneId &&
         process.env.HERDR_ENV === '1' && !worker.registered &&

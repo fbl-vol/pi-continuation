@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Type } from 'typebox';
+import { watch } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicJson, atomicText, claim, defaultRoot, ensureRoot, readJson } from './store.mjs';
@@ -18,6 +19,17 @@ import { SCHEMA_VERSION, MAX_FINAL_REPLY_BYTES, readObservation, readSupervisor,
 import { diagnostics, workerStartRefusal } from './diagnostics.mjs';
 import { guardPromptUI, hostPromptCause } from './prompt-guard.mjs';
 import { prerequisitePath, readPrerequisite, validPrerequisiteFiles, inputFilePresent, namesPrerequisite } from './prerequisites.mjs';
+
+const WORKER_JOIN_TIMEOUT_MS = 15_000;
+
+function committedJoin(state, record, start) {
+  const binding = state?.workers[record.workerId];
+  if (state?.ownerToken !== start.ownerToken || binding?.lastStartNonce !== start.nonce ||
+      binding.sessionId !== record.sessionId || binding.sessionFile !== record.sessionFile ||
+      binding.paneId !== record.paneId) return;
+  return { accepted: true, workerId: record.workerId, nonce: start.nonce, ownerToken: start.ownerToken,
+    globalPaused: state.paused, routePaused: state.routes[binding.route]?.paused, workerPaused: binding.paused };
+}
 
 const replyText = entry => Array.isArray(entry?.message?.content) ? entry.message.content
   .filter(part => part?.type === 'text' && typeof part.text === 'string')
@@ -87,6 +99,43 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   let prompts;
   let promptUI;
   let pendingWrite = Promise.resolve();
+  let joinPending;
+  let joinWatch;
+  const closeJoinWatch = () => { joinWatch?.close(); joinWatch = undefined; };
+  const notifyJoined = (ctx, result) => ctx.ui.notify(result.globalPaused || result.routePaused || result.workerPaused ?
+    'Worker joined; an independent supervision scope remains paused' :
+    'Worker supervision started; ordinary task messages remain supervised', 'info');
+  async function watchLateJoin(ctx, record, pending, session) {
+    closeJoinWatch();
+    const { start } = pending;
+    const current = () => worker === record && record.start === start && joinPending === pending &&
+      pending.version === stopVersion && hold && holdReason === 'restored' && prompts?.intact && !prompts.blocked &&
+      ctx.isIdle() && isDeepStrictEqual(currentSession(ctx), session);
+    const check = async () => {
+      if (!current()) { if (joinPending === pending) closeJoinWatch(); return; }
+      const saved = await readSupervisor(root).catch(() => undefined);
+      const receipt = committedJoin(saved, record, start);
+      if (!receipt || !current()) return;
+      closeJoinWatch();
+      joinPending = undefined;
+      hold = false; holdReason = undefined;
+      stopVersion++;
+      if (await observe({ session, outcome: 'unknown', stop: null }, ctx)) notifyJoined(ctx, receipt);
+    };
+    try {
+      // Atomic replacement changes the file's inode; watch the parent directory.
+      const watcher = watch(root, { persistent: false }, (_event, file) => {
+        if (!file || String(file) === 'supervisor.json') void check();
+      });
+      joinWatch = watcher;
+      watcher.on('error', error => {
+        if (joinWatch !== watcher) return;
+        closeJoinWatch();
+        report('watch worker join receipt', error, ctx);
+      });
+    } catch (error) { report('watch worker join receipt', error, ctx); }
+    await check(); // Cover a commit between the first receipt read and subscription.
+  }
   const connectReceiver = (ctx, record) => receive(root, record, pi, ctx,
     () => stopVersion, () => hold || worker !== record || !prompts || prompts.blocked,
     (action, context, prior) => retainedAssignment?.(action, context, prior));
@@ -117,7 +166,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   const observe = (value, ctx) => {
     const owner = worker;
     // Hold is independent of activity: a new turn must not erase an unresolved stop.
-    const saved = { ...value, schemaVersion: SCHEMA_VERSION, hold, version: stopVersion,
+    const pendingJoin = hold && holdReason === 'restored' && joinPending?.version === stopVersion ?
+      joinPending.start.nonce : undefined;
+    if (!pendingJoin) { closeJoinWatch(); joinPending = undefined; }
+    const saved = { ...value, schemaVersion: SCHEMA_VERSION, hold, version: stopVersion, pendingJoin,
       holdReason: owner.managedInput && hold ? holdReason ?? 'restored' : undefined,
       holdError: hold ? holdError : undefined,
       holdPrompt: hold && holdReason === 'prompt' ? holdPrompt : undefined,
@@ -140,7 +192,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         holdError = { kind: 'checkpoint', at: new Date().toISOString() };
         await atomicJson(`${root}/observation-${owner.workerId}.json`, {
           ...saved, outcome: 'error', stop: null, hold: true, holdReason: 'error', holdError,
-          holdPrompt: undefined, parkedReport: undefined, commandReport: undefined,
+          holdPrompt: undefined, pendingJoin: undefined, parkedReport: undefined, commandReport: undefined,
           ...(checkpoint !== undefined && saved.outcome === 'completed' && !saved.hold &&
             saved.stop && saved.finalReply ?
             { checkpointRecovery: { report: saved, hash: checkpointHash(checkpoint) } } : {}),
@@ -287,6 +339,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   });
 
   const restoreRegistration = async ctx => {
+    closeJoinWatch();
+    joinPending = undefined;
     startEpoch++;
     clearPendingStart();
     const restoringFromShutdown = shutdownVersion === stopVersion;
@@ -351,6 +405,11 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
         if (!ctx.isIdle()) previousAssistantId = lastAssistantId(ctx);
         watchTerminalInput(ctx);
         await startReceiver(ctx);
+        if (!promptInterrupted && lastObserved?.pendingJoin && lastObserved.pendingJoin === record.start?.nonce &&
+            isDeepStrictEqual(lastObserved.session, session)) {
+          joinPending = { start: record.start, version: stopVersion };
+          await watchLateJoin(ctx, record, joinPending, session);
+        }
         if (recovered) {
           try {
             await sendAction(root, { type: 'checkpoint-recovered', workerId: worker.workerId,
@@ -394,6 +453,9 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     });
   };
   const requestStart = async (ctx, request) => {
+    if (joinPending) {
+      ctx.ui.notify('Worker join is already awaiting supervisor confirmation.', 'info'); return;
+    }
     if (starting || (pendingStart && !request)) {
       ctx.ui.notify('Worker start is already in progress', 'info'); return;
     }
@@ -655,7 +717,10 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     }
     const coordinatorEntry = entries.filter(entry => entry.type === 'custom' &&
       entry.customType === 'pi-continuation-coordinator' && entry.data?.sessionId === session.id).at(-1)?.data;
-    if (session.id === supervisor.supervisorSession || (coordinatorEntry && coordinatorEntry.role !== 'owner')) {
+    const returningInboxWorker = coordinatorEntry?.role === 'reader-inbox' && recordAtStart &&
+      supervisor.workers[recordAtStart.workerId]?.sessionFile === session.file;
+    if (session.id === supervisor.supervisorSession ||
+        (coordinatorEntry && coordinatorEntry.role !== 'owner' && !returningInboxWorker)) {
       ctx.ui.notify('A supervisor or ordinary coordinator cannot become a worker', 'error'); return;
     }
     if (!delegated && !request && !ctx.isIdle()) {
@@ -723,37 +788,30 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     record.start = { nonce: delegated?.id ?? randomUUID(), ownerToken: supervisor.ownerToken,
       ...(supervisor.workers[record.workerId]?.stopped ?
         { returnToken: supervisor.workers[record.workerId].stopToken } : {}) };
+    const version = stopVersion;
+    const pinned = currentSession(ctx);
+    const unchanged = () => worker === record && version === stopVersion && !guard.blocked &&
+      isDeepStrictEqual(currentSession(ctx), pinned);
     try {
       await atomicJson(`${root}/worker-${record.workerId}.json`, record);
       const sendJoin = async () => {
         const { workerId } = record;
         const start = record.start;
         let reply, failure;
-        try { reply = await sendAction(root, { type: 'worker-start', workerId, ...start }, 'supervisor'); }
+        try {
+          reply = await sendAction(root, { type: 'worker-start', workerId, ...start }, 'supervisor',
+            delegated ? undefined : { timeoutMs: WORKER_JOIN_TIMEOUT_MS });
+        }
         catch (error) { failure = error; }
         if (!reply?.accepted && !reply?.replacementRequired) {
           // A reply can be lost after the supervisor committed the join. Read
           // the exact receipt instead of resending or inventing a new hold.
           const saved = await readSupervisor(root).catch(() => undefined);
-          const binding = saved?.workers[workerId];
-          if (saved?.ownerToken === start.ownerToken && binding?.lastStartNonce === start.nonce &&
-              binding.sessionId === record.sessionId && binding.sessionFile === record.sessionFile &&
-              binding.paneId === record.paneId) {
-            return { accepted: true, workerId, nonce: start.nonce, ownerToken: start.ownerToken,
-              globalPaused: saved.paused, routePaused: saved.routes[binding.route]?.paused,
-              workerPaused: binding.paused };
-          }
+          const receipt = committedJoin(saved, record, start);
+          if (receipt) return receipt;
         }
         if (failure) throw failure;
         return reply;
-      };
-      const guard = promptsFor(ctx);
-      const version = stopVersion;
-      const pinned = currentSession(ctx);
-      const unchanged = () => {
-        const now = currentSession(ctx);
-        return worker === record && version === stopVersion && !guard.blocked &&
-          now.id === pinned.id && now.file === pinned.file && now.leaf === pinned.leaf;
       };
       let result = await sendJoin();
       if (result.replacementRequired && result.workerId === record.workerId &&
@@ -778,14 +836,22 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
           'Replacement not confirmed or worker changed; old registration retained, new worker held' :
           workerStartRefusal(result.code), 'warning'); return;
       }
-      ctx.ui.notify(result.globalPaused || result.routePaused || result.workerPaused ?
-        'Worker joined; an independent supervision scope remains paused' :
-        'Worker supervision started; ordinary task messages remain supervised', 'info');
+      notifyJoined(ctx, result);
     } catch (error) {
-      // The owner may have accepted before the response was lost. Fence delivery,
-      // retain the confirmed nonce/history, and never retry this request blindly.
-      hold = true; holdReason = 'restored'; stopVersion++;
-      if (worker === record) await observe({ session: currentSession(ctx), outcome: 'unknown', stop: null }, ctx);
+      if (worker !== record) return;
+      // Preserve intervening input, prompt and run holds; only a fence created
+      // by this timeout can be released by a matching receipt.
+      if (!hold) {
+        const awaitReceipt = !delegated && error.code === 'IPC_TIMEOUT' && unchanged() && ctx.isIdle();
+        hold = true; holdReason = 'restored'; stopVersion++;
+        joinPending = awaitReceipt ? { start: record.start, version: stopVersion } : undefined;
+        if (!await observe({ session: currentSession(ctx), outcome: 'unknown', stop: null }, ctx)) return;
+        if (awaitReceipt) {
+          ctx.ui.notify('Worker join is awaiting supervisor confirmation; work remains held until confirmed.', 'warning');
+          if (joinPending?.start === record.start) await watchLateJoin(ctx, record, joinPending, pinned);
+          return;
+        }
+      }
       report('start worker', error, ctx);
     }
   };
@@ -950,6 +1016,8 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
     await observe(currentReport ?? { session: now, outcome: 'unknown', stop: null }, ctx);
   };
   pi.on('session_shutdown', async () => {
+    closeJoinWatch();
+    joinPending = undefined;
     startEpoch++;
     clearPendingStart();
     if (preparing) preparing.interrupted = true;
@@ -969,7 +1037,7 @@ export function bindObservation(pi, { root = defaultRoot(), socketPath = process
   // supervisor review evidence, never permission by itself.
   return {
     restoreRegistration,
-    get registered() { return !!worker; }, get hold() { return hold; },
+    get registered() { return !!worker; }, get workerId() { return worker?.workerId; }, get hold() { return hold; },
     get interactionVersion() { return stopVersion; },
     flushObservations() { return pendingWrite; },
     launchEvidence(ctx) {

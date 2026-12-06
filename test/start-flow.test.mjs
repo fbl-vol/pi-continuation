@@ -92,6 +92,44 @@ test('P1/P3 a lost reply after join commit preserves the user typing fence witho
   assert.ok(!f.worker.notifications.some(([message]) => /start worker failed/.test(message)));
 });
 
+test('P1/P3 a manual join reconciles a commit after its deadline without replay', async t => {
+  let requests = 0;
+  let release;
+  let joining;
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await startFixture(t, {
+    startOwnerServer: (root, token, handler) => ownerServer(root, token, async request => {
+      if (request.type !== 'worker-start') return handler(request);
+      requests++;
+      joining = gate.then(() => handler(request));
+      return joining;
+    }),
+  });
+  try {
+    await f.supervisorCommand('start');
+    const began = performance.now();
+    await f.workerStart();
+    assert.ok(performance.now() - began >= 14_500, 'manual join uses its own IPC deadline');
+    const id = f.workerId();
+    const record = await readJson(join(f.root, `worker-${id}.json`));
+    assert.equal((await f.observation()).pendingJoin, record.start.nonce);
+    assert.equal((await f.observation()).hold, true);
+    assert.equal((await f.state()).workers[id], undefined);
+
+    await f.worker.emit('session_shutdown', { reason: 'reload' });
+    await f.worker.emit('session_start', { reason: 'reload' });
+    release();
+    assert.equal((await joining).accepted, true);
+    const deadline = performance.now() + 5000;
+    while ((await f.observation()).hold && performance.now() < deadline) await delay(20);
+    assert.equal((await f.observation()).hold, false);
+    assert.equal((await f.observation()).pendingJoin, undefined);
+    assert.equal((await f.state()).workers[id].lastStartNonce, record.start.nonce);
+    assert.equal(requests, 1);
+    assert.deepEqual(f.worker.messages, []);
+  } finally { release(); await joining; }
+});
+
 for (const scenario of ['settled', 'paused', 'replaced']) test(`P2/P4/P5 the coordinator waits for its existing readers (${scenario})`, async t => {
   const paused = scenario === 'paused';
   const f = await startFixture(t);
