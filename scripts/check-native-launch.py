@@ -358,13 +358,19 @@ def run(root, model, package, baseline, evidence, nested, checkpoint_recovery, p
                LOGNAME='fixture', SHELL='/bin/sh', TERM='xterm-256color', LANG='C.UTF-8',
                XDG_CONFIG_HOME=str(root/'config'), XDG_RUNTIME_DIR=str(root/'runtime'),
                XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'))
-    if model.late_worker_join:
+    if model.late_worker_join or model.slow_reader_enrollment:
         hook = root/'late-worker-join.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
-const { writeFileSync } = require('node:fs');
+const { readFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
 const emit = Socket.prototype.emit;
 Socket.prototype.emit = function (event, data, ...args) {
   if (event === 'data' && typeof data === 'string' && data.startsWith('{"type":"worker-start",')) {
+    if (process.env.FIXTURE_SLOW_READER === '1') {
+      const { workerId, nonce } = JSON.parse(data);
+      const record = JSON.parse(readFileSync(join(process.env.HOME, '.pi-continuation', `worker-${workerId}.json`)));
+      if (record.delegationId !== nonce) return emit.call(this, event, data, ...args);
+    }
     writeFileSync(process.env.FIXTURE_JOIN_FRAMES, data, { flag: 'a' });
     // Queue the complete frame on the supervisor side. Even if the caller
     // disconnects, the already received request can commit later.
@@ -376,7 +382,8 @@ Socket.prototype.emit = function (event, data, ...args) {
 };
 ''')
         env.update(NODE_OPTIONS=f'--require={hook}', FIXTURE_JOIN_FRAMES=str(root/'worker-join-frames'),
-                   FIXTURE_JOIN_DELAY='4000' if model.late_worker_join == 'slow' else '17000')
+                   FIXTURE_SLOW_READER='1' if model.slow_reader_enrollment else '',
+                   FIXTURE_JOIN_DELAY='4000' if model.slow_reader_enrollment or model.late_worker_join == 'slow' else '17000')
     if model.enrollment_reply or model.owner_resume_reply or model.replacement_enrollment_restart or model.reader_fresh_held:
         hook = root/'continuation-fault.cjs'
         hook.write_text(r'''const { Socket } = require('node:net');
@@ -1029,7 +1036,7 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert parent['paneId'] == planner and parent['sessionFile'] == session and not parent['paused']
                 original_panes = {item['pane_id'] for item in cli('pane', 'list')['panes']}
                 cli('agent', 'prompt', planner, 'Read three synthetic records in parallel. Use the fixture reader model and give the next record to whoever finishes first.')
-                if baseline:
+                if baseline and not model.slow_reader_enrollment:
                     until('supervised requester refused before confirmation', lambda: 'No scoped delegation grant' in visible(planner))
                     assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
                     assert {item['pane_id'] for item in cli('pane', 'list')['panes']} == original_panes
@@ -1038,6 +1045,22 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 until('one inline reader queue confirmation', lambda: 'Run this read-only queue in 3 readers?' in visible(planner))
                 assert not list(state_dir.glob('delegation-*.json')) and not list(state_dir.glob('spawn-*.json'))
                 cli('agent', 'send-keys', planner, 'enter')
+                def launch_tickets():
+                    return [json.loads(path.read_text()) for path in state_dir.glob('spawn-????????-*.json')]
+                if baseline and model.slow_reader_enrollment:
+                    def held_children():
+                        tickets = launch_tickets()
+                        return tickets if len(tickets) == 3 and all(t['status'] == 'held' for t in tickets) else None
+                    tickets = until('three original readers held after inner join timed out', held_children, 65)
+                    for ticket in tickets:
+                        screen = subprocess.check_output([herdr, 'pane', 'read', ticket['paneId'],
+                                                          '--source', 'recent-unwrapped', '--lines', '45'],
+                                                         cwd=work, env=env, text=True, timeout=8)
+                        assert 'IPC_TIMEOUT' in ''.join(screen.split()), screen
+                        assert not (state_dir/f"spawn-receipt-{ticket['id']}.json").exists()
+                    assert set(json.loads(state_path.read_text())['workers']) == {parent['workerId']}
+                    print('Native v0.7.25 baseline: three delegated IPC timeouts, three held panes, no result or dispatch.', flush=True)
+                    return
                 def results(count=4):
                     saved = json.loads(state_path.read_text())
                     sent = [n for n in saved['notices'].values() if n['status'] == 'sent' and n['kind'] == 'completion' and
@@ -1054,8 +1077,12 @@ rows = [["state_icon", "state_text", "workspace"], ["agent"], ["$pi_continuation
                 assert len(grants) == 1 and grants[0]['parent']['sessionFile'] == session
                 assert grants[0]['requesterWorkerId'] == parent['workerId']
                 assert all(n['recipient']['role'] == 'reader-inbox' for n in notices)
-                tickets = [json.loads(path.read_text()) for path in state_dir.glob('spawn-????????-*.json')]
+                tickets = launch_tickets()
                 assert len(tickets) == 3 and all(t['model'] == 'fixture/reader' and t['status'] == 'dispatched' for t in tickets)
+                if model.slow_reader_enrollment:
+                    frames = [json.loads(line) for line in (root/'worker-join-frames').read_text().splitlines()]
+                    assert len(frames) == 3 and {frame['nonce'] for frame in frames} == {t['id'] for t in tickets}
+                    print('Native delayed delegated enrollment: all three original children joined once and dispatched.', flush=True)
                 journal = [json.loads(line) for line in Path(session).read_text().splitlines()]
                 assert len([item for item in journal if item.get('customType') == 'pi-continuation-coordinator'
                             and item.get('data', {}).get('role') == 'reader-inbox']) == 1
@@ -2158,6 +2185,7 @@ if __name__ == '__main__':
     parser.add_argument('--manual-delegation', action='store_true', help='grant and revoke a manual scope through /continuation')
     parser.add_argument('--delegate-model', action='store_true', help='start a supervised read-only delegate on a non-default model')
     parser.add_argument('--supervised-reader-queue', action='store_true', help='confirm and run an ordinary reader queue from an exactly supervised worker')
+    parser.add_argument('--slow-reader-enrollment', action='store_true', help='run that queue with delegated Join frames delayed beyond 2.5 seconds')
     parser.add_argument('--ordinary-delegate', action='store_true', help='exercise read-only delegation from chat without setup')
     parser.add_argument('--reader-refill', action='store_true', help='send two tasks to one reader in the same confirmed queue')
     parser.add_argument('--reader-multi', action='store_true', help='reuse one reader, add one slot, and refill whichever finishes first')
@@ -2231,7 +2259,8 @@ if __name__ == '__main__':
         model.reader_handoff = args.reader_handoff or model.reader_departure
         model.reader_fresh_held = args.reader_fresh_held or model.reader_handoff
         model.reader_refill = args.reader_refill or args.reader_multi
-        model.supervised_reader_queue = args.supervised_reader_queue
+        model.slow_reader_enrollment = args.slow_reader_enrollment
+        model.supervised_reader_queue = args.supervised_reader_queue or model.slow_reader_enrollment
         model.requester_worker_id = None
         model.ordinary_delegate = args.ordinary_delegate or model.reader_refill or model.reader_fresh_held or model.supervised_reader_queue
         model.delegate_model = args.delegate_model or model.ordinary_delegate
