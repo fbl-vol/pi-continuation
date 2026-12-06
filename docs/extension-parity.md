@@ -95,8 +95,9 @@ occupant, then joins the intended supervisor **before** native assignment dispat
 An explicit model request uses Pi's model catalog and native startup flag; the
 child must report the selected model or no task is sent. Omission preserves normal
 Pi startup selection. Model choice grants no extra authority or confirmation.
-It never discovers/enrolls existing panes, replaces a worker or creates/replaces a
-supervisor. As with blank worker start, native Pi owns journal materialization on
+This ordinary spawn path never discovers/enrolls existing panes, replaces a worker
+or creates/replaces a supervisor. The separate read-only queue may reuse a reader
+already enrolled through that queue workflow, as described below. As with blank worker start, native Pi owns journal materialization on
 its first real task; no synthetic journal/task is fabricated to obtain identity.
 A matched native `before_agent_start`/`agent_start` pair establishes the one-use
 initial-task receipt; a void messaging call alone does not prove delivery.
@@ -124,6 +125,34 @@ review-fix selection or acceptance. **Awaiting user finding selection is a genui
 decision pause**: a supervisor must not resume a worker to apply review findings
 until the user selects them. Independent review remains distinct from acceptance.
 Source/fake-runtime validation is not authority for live spawning or installation.
+
+### Ordinary-chat read-only queue
+
+An ordinary Herdr Pi session can propose a finite read-only queue to the
+already-running supervisor. The extension shows the original request, exact task
+list, requested model, and existing/new reader counts in one native confirmation
+in that pane. Chat text or a tool call alone is not consent. The confirmation
+has the same terminal-input trust boundary as other native Pi controls. Cancel
+creates no grant or launch; confirming does not register a supervising owner or
+authorize writers or subdelegation. Multi-reader work requires an explicit model.
+
+Each initial task gets one slot, up to eight, with additional already-confirmed
+tasks claimed by eligible readers after delivery of their preceding results. The
+supervisor sends results to a private inbox pinned to the original saved Pi
+session. Reuse keeps the exact reader pane and saved session, and the receiver
+rechecks its active model, stop and holds before accepting another task. A
+reuse-only request never creates a pane. A failed or uncertain send stays attached
+to the original task and reader; it is not replayed or reassigned automatically.
+
+A fresh requester may reuse a previously enrolled reader only from a proved
+finished queue with all results delivered and no unresolved notice or hold. The
+same confirmation covers the new scope and return address. The supervisor pins
+completion evidence for every old slot before switching the first binding. Old
+grants, reports and receipts remain unchanged. After positive requester departure,
+a fully finished reader remains explicit reusable capacity. A verified graceful
+supervisor replacement can preserve that finished availability without transferring
+any old launch authority. Unknown or unregistered sessions are not adopted; busy,
+held, or uncertain panes are not automatically closed or re-enrolled.
 
 ### Approved one-command owner launch (since v0.4.1)
 

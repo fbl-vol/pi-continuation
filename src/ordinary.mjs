@@ -16,7 +16,8 @@ export function bindContinuation(pi, options = {}) {
   const supervisor = bindSupervisor(pi, { ...options, allowExperimentalActivation: true });
   const coordinator = bindCoordinator(pi, { ...options, confirmOwner: worker.confirmDelegation, decisionUI: worker });
   const delegation = bindDelegation(pi, worker, { ...options, registerOwner: coordinator.registerOwner,
-    replaceOwner: coordinator.replaceOwner, restoreCoordinator: coordinator.restoreRegistration });
+    replaceOwner: coordinator.replaceOwner, restoreCoordinator: coordinator.restoreRegistration,
+    registerReaderInbox: coordinator.registerReaderInbox });
   bindManagement(pi, worker, supervisor, coordinator, { ...options, delegation });
   return Object.assign(worker, { delegation, supervisor });
 }

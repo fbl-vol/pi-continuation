@@ -116,8 +116,15 @@ export async function workerStartCandidate(root, request, state, live, superviso
     throw Object.assign(new Error('Replacement binding changed'), { code: 'WORKER_CONFLICT' });
   const candidate = await workerCandidate(root, request.workerId, route, others, live, supervisorPane);
   if (delegated?.displayLabel) candidate.displayLabel = delegated.displayLabel;
-  if (delegated?.recipient) candidate.recipient = await coordinatorCandidate(root,
-    delegated.recipient.id, others, live, supervisorPane);
+  if (delegated?.recipient) {
+    candidate.recipient = await coordinatorCandidate(root, delegated.recipient.id, others, live, supervisorPane);
+    if (candidate.recipient.role === 'reader-inbox' &&
+        (delegated.role !== 'read-only' || delegated.parentWorkerId ||
+          candidate.recipient.paneId !== delegated.parent.paneId ||
+          candidate.recipient.sessionId !== delegated.parent.sessionId ||
+          candidate.recipient.sessionFile !== delegated.parent.sessionFile))
+      throw new Error('Reader inbox must be the exact requesting session');
+  }
   return { binding: existing ?? candidate, route, repeated, replacement };
 }
 
@@ -142,5 +149,5 @@ export async function coordinatorCandidate(root, id, state, live, supervisorPane
       worker.paneId !== binding.paneId || worker.sessionId !== binding.sessionId ||
       worker.sessionFile !== binding.sessionFile))
     throw new Error('A worker cannot become a coordinator');
-  return { ...binding, ...(record.role === 'owner' ? { role: 'owner' } : {}) };
+  return { ...binding, ...(['owner', 'reader-inbox'].includes(record.role) ? { role: record.role } : {}) };
 }
